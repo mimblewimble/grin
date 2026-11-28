@@ -952,10 +952,12 @@ where
 		headers: &[BlockHeader],
 		sync_head: chain::Tip,
 	) -> Result<bool, chain::Error> {
-		match self
-			.chain()
-			.sync_block_headers(headers, sync_head, chain::Options::SYNC)
-		{
+		// PoW is checked while decoding legacy headers.
+		match self.chain().sync_block_headers(
+			headers,
+			sync_head,
+			chain::Options::SYNC | chain::Options::POW_VERIFIED_ON_READ,
+		) {
 			Ok(new_head) => {
 				if let Some(new_head) = new_head {
 					self.sync_state.update_header_sync(sync_head, new_head);
@@ -1080,9 +1082,12 @@ where
 			{
 				continue;
 			}
-			let result =
-				self.chain()
-					.sync_block_headers(&entry.headers, sync_head, chain::Options::SYNC);
+			// PoW is checked while decoding the header segment.
+			let result = self.chain().sync_block_headers(
+				&entry.headers,
+				sync_head,
+				chain::Options::SYNC | chain::Options::POW_VERIFIED_ON_READ,
+			);
 			match result {
 				Ok(head) => {
 					self.sync_state
