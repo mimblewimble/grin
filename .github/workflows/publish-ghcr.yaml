@@ -2,10 +2,6 @@ name: Build and Push to GHCR
 
 on:
   workflow_call:
-    inputs:
-      prerelease:
-        required: true
-        type: boolean
     outputs:
       image:
         description: Published image reference
@@ -111,14 +107,10 @@ jobs:
       - name: Generate image tag
         id: vars
         run: |
-          tag=
           case "$GITHUB_REF" in
             refs/tags/v*)
               version=${GITHUB_REF_NAME#v}
               version=${version//+/_}
-              if [ '${{ inputs.prerelease }}' = false ]; then
-                tag=latest
-              fi
               ;;
             refs/heads/master) version=latest ;;
             refs/heads/staging) version=staging ;;
@@ -128,10 +120,7 @@ jobs:
               version=branch-${slug:0:108}-${ref_hash:0:12}
               ;;
           esac
-          {
-            echo "version=$version"
-            echo "tag=$tag"
-          } >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Docker meta
         id: meta
@@ -140,7 +129,6 @@ jobs:
           images: ${{ env.GHCR_IMAGE }}
           tags: |
             type=raw,value=${{ steps.vars.outputs.version }},enable=true
-            type=raw,value=${{ steps.vars.outputs.tag }},enable=${{ steps.vars.outputs.tag != '' }}
 
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests

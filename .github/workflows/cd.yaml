@@ -348,8 +348,6 @@ jobs:
     needs: version
     name: Docker
     uses: ./.github/workflows/publish-ghcr.yaml
-    with:
-      prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
     permissions:
       contents: read
       packages: write
