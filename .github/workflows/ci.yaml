@@ -12,9 +12,7 @@ jobs:
       - run: rustup toolchain install 1.99.0 --profile minimal --component clippy
       - run: cargo +1.99.0 clippy -p 'grin*' --all-targets --no-deps -- -D warnings
       - name: Check Tor
-        run: |
-          git submodule update --init tor/arti
-          cargo +1.99.0 clippy --locked --manifest-path tor/Cargo.toml --all-targets --no-deps -- -D warnings
+        run: cargo +1.99.0 clippy --locked --manifest-path tor/Cargo.toml --all-targets --no-deps -- -D warnings
   linux-tests:
     name: Linux Tests
     runs-on: ubuntu-latest
@@ -28,7 +26,6 @@ jobs:
       - name: Test Tor
         run: |
           sudo apt-get update && sudo apt-get install -y libsqlite3-dev
-          git submodule update --init tor/arti
           cargo test --locked --release --manifest-path tor/Cargo.toml
           cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
 
@@ -69,9 +66,7 @@ jobs:
       - name: Tests
         run: cargo test --release -p 'grin*' --locked
       - name: Test Tor
-        run: |
-          git submodule update --init tor/arti
-          cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
+        run: cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
 
   windows-tests:
     name: Windows Tests
@@ -88,9 +83,7 @@ jobs:
       - name: Tests
         run: cargo test --release -p 'grin*' --locked
       - name: Test Tor
-        run: |
-          git submodule update --init tor/arti
-          cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
+        run: cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
 
   bsd-tests:
     needs: clippy
