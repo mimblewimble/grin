@@ -651,14 +651,8 @@ impl TxHashSet {
 		for (key, pos1) in batch.output_pos_iter()?.flatten() {
 			let pos0 = pos1.pos - 1;
 			if let Some(out) = output_pmmr.get_data(pos0) {
-				if let Ok(pos0_via_mmr) = batch.get_output_pos(&out.commitment()) {
-					// If the pos matches and the index key matches the commitment
-					// then keep the entry, other we want to clean it up.
-					if pos0 == pos0_via_mmr
-						&& batch.is_match_output_pos_key(&key, &out.commitment())
-					{
-						continue;
-					}
+				if batch.is_match_output_pos_key(&key, &out.commitment()) {
+					continue;
 				}
 			}
 			pos_to_delete.push(key);
