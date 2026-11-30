@@ -125,11 +125,7 @@ pub trait OwnerRpc: Sync + Send {
 	# );
 	```
 	 */
-	fn get_mining_status(&self) -> Result<MiningStatus, Error> {
-		Err(Error::Internal(
-			"no mining stats provider configured".into(),
-		))
-	}
+	fn get_mining_status(&self) -> Result<MiningStatus, Error>;
 
 	/**
 	Networked version of [Owner::validate_chain](struct.Owner.html#method.validate_chain).
