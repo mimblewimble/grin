@@ -2,3 +2,7 @@
 	path = tor/arti
 	url = https://github.com/mimblewimble/arti
 	branch = grin-0.48
+[submodule "store/heed"]
+	path = store/heed
+	url = https://github.com/mimblewimble/heed
+	branch = grin-openbsd

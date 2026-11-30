@@ -393,6 +393,11 @@ where
 
 		self.file.as_mut().unwrap().write_all(&self.buffer[..])?;
 		self.file.as_mut().unwrap().sync_all()?;
+		#[cfg(target_os = "openbsd")]
+		{
+			// OpenBSD may keep reading from the old mapping after a write
+			self.mmap = None;
+		}
 
 		self.buffer.clear();
 		self.buffer_start_pos = self.size_in_elmts()?;
@@ -613,5 +618,55 @@ where
 	/// Path of the underlying file
 	pub fn path(&self) -> &Path {
 		&self.path
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn flush_map() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("data");
+		let mut file = AppendOnlyFile::<SizeEntry>::open(
+			path,
+			SizeInfo::FixedSize(SizeEntry::LEN),
+			ProtocolVersion(1),
+		)
+		.unwrap();
+
+		for value in 0..3 {
+			file.append_elmt(&SizeEntry {
+				offset: value,
+				size: value as u16,
+			})
+			.unwrap();
+			file.flush().unwrap();
+			let entry = file.read_as_elmt(value).unwrap();
+			assert_eq!((entry.offset, entry.size), (value, value as u16));
+		}
+	}
+
+	#[cfg(target_os = "openbsd")]
+	#[test]
+	fn failed_flush_preserves_map() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("data");
+		let mut file = AppendOnlyFile::<SizeEntry>::open(
+			path.clone(),
+			SizeInfo::FixedSize(SizeEntry::LEN),
+			ProtocolVersion(1),
+		)
+		.unwrap();
+		let entry = SizeEntry { offset: 1, size: 2 };
+		file.append_elmt(&entry).unwrap();
+		file.flush().unwrap();
+		std::fs::rename(&path, dir.path().join("data.old")).unwrap();
+		std::fs::create_dir(&path).unwrap();
+		file.append_elmt(&entry).unwrap();
+		assert!(file.flush().is_err());
+		let saved = file.read_as_elmt(0).unwrap();
+		assert_eq!((saved.offset, saved.size), (entry.offset, entry.size));
 	}
 }

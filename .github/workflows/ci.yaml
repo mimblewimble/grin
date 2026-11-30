@@ -6,32 +6,53 @@ jobs:
     name: Cargo clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
       - run: rustup toolchain install 1.99.0 --profile minimal --component clippy
-      - run: cargo +1.99.0 clippy --workspace --all-targets -- -D warnings
+      - run: cargo +1.99.0 clippy -p 'grin*' --all-targets --no-deps -- -D warnings
       - name: Check Tor
-        run: |
-          git submodule update --init tor/arti
-          cargo +1.99.0 clippy --locked --manifest-path tor/Cargo.toml --all-targets --no-deps -- -D warnings
+        run: cargo +1.99.0 clippy --locked --manifest-path tor/Cargo.toml --all-targets --no-deps -- -D warnings
   linux-tests:
     name: Linux Tests
     runs-on: ubuntu-latest
     needs: clippy
-    strategy:
-      matrix:
-        job_args: [servers, chain, core, keychain, pool, p2p, src, api, util, store]
     steps:
-      - uses: actions/checkout@v3
-      - name: Test ${{ matrix.job_args }}
-        working-directory: ${{ matrix.job_args }}
-        run: cargo test --release
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Tests
+        run: cargo test --release -p 'grin*' --locked
       - name: Test Tor
-        if: matrix.job_args == 'p2p'
         run: |
           sudo apt-get update && sudo apt-get install -y libsqlite3-dev
-          git submodule update --init tor/arti
           cargo test --locked --release --manifest-path tor/Cargo.toml
           cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
+
+  musl-tests:
+    needs: clippy
+    name: Linux musl ${{ matrix.arch }} Tests
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            image: ghcr.io/rust-cross/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            image: ghcr.io/rust-cross/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Tests
+        run: cargo test --release -p 'grin*' --locked --target ${{ matrix.target }}
 
   macos-tests:
     name: macOS Tests
@@ -39,33 +60,77 @@ jobs:
     needs: clippy
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
       - name: Tests
-        run: cargo test --release --all
+        run: cargo test --release -p 'grin*' --locked
       - name: Test Tor
-        run: |
-          git submodule update --init tor/arti
-          cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
+        run: cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
 
   windows-tests:
     name: Windows Tests
     runs-on: windows-2022
     needs: clippy
     env:
+      CC_x86_64_pc_windows_msvc: clang-cl
       ROARING_ARCH: x86-64-v2
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
       - name: Tests
-        run: cargo test --release --all
+        run: cargo test --release -p 'grin*' --locked
       - name: Test Tor
-        run: |
-          git submodule update --init tor/arti
-          cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
+        run: cargo test --locked --release --manifest-path tor/Cargo.toml --features tor-static
+
+  bsd-tests:
+    needs: clippy
+    name: ${{ matrix.name }} Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    concurrency:
+      group: bsd-${{ matrix.os }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: cpa.sh {0} --sync-files runner-to-vm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: OpenBSD
+            os: openbsd
+            version: "7.9"
+            install: sudo pkg_add rust git cmake pkgconf gmake curl
+          - name: FreeBSD
+            os: freebsd
+            version: "14.4"
+            install: sudo pkg install -y rust git cmake pkgconf gmake curl
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Start ${{ matrix.name }}
+        uses: cross-platform-actions/action@v1.3.0
+        with:
+          operating_system: ${{ matrix.os }}
+          architecture: x86-64
+          version: ${{ matrix.version }}
+          cpu_count: 4
+          memory: 6G
+
+      - name: Install dependencies
+        run: ${{ matrix.install }}
+
+      - name: Tests
+        run: cargo test --release -p 'grin*' --locked
 
   telegram-notify:
     name: Telegram Notification
-    needs: [clippy, linux-tests, macos-tests, windows-tests]
+    needs: [clippy, linux-tests, musl-tests, macos-tests, windows-tests, bsd-tests]
     if: always() && github.event_name == 'push'
     uses: ./.github/workflows/telegram.yaml
     secrets: inherit
@@ -75,6 +140,8 @@ jobs:
       details: |
         <b>Clippy:</b> ${{ needs.clippy.result }}
         <b>Linux:</b> ${{ needs.linux-tests.result }}
+        <b>musl:</b> ${{ needs.musl-tests.result }}
         <b>macOS:</b> ${{ needs.macos-tests.result }}
         <b>Windows:</b> ${{ needs.windows-tests.result }}
+        <b>BSD:</b> ${{ needs.bsd-tests.result }}
       commit_message: ${{ github.event.head_commit.message }}

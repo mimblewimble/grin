@@ -1,30 +1,47 @@
 name: Snap Package
 
 on:
-  workflow_dispatch:
-  push:
-    branches:
-      - master
-      - staging
+  workflow_call:
+    inputs:
+      build_label:
+        required: true
+        type: string
+      prerelease:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  BUILD_LABEL: ${{ inputs.build_label }}
 
 jobs:
   build-snap:
-    name: Build snap
+    name: Snap ${{ matrix.arch }}
     strategy:
+      fail-fast: false
       matrix:
-        runs-on: [ubuntu-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runs-on }}
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          submodules: recursive
 
       - name: Prepare snapcraft project
         run: |
           grade=devel
-          if [ "${{ github.ref_name }}" = "master" ]; then
+          if [ "$GITHUB_REF" = refs/heads/master ]; then
+            grade=stable
+          elif [[ "$GITHUB_REF" == refs/tags/v* && '${{ inputs.prerelease }}' = false ]]; then
             grade=stable
           fi
-
           mkdir -p snap
           sed "s/SNAP_GRADE/$grade/" .packaging/snaps/snapcraft.yaml > snap/snapcraft.yaml
 
@@ -34,26 +51,29 @@ jobs:
         with:
           path: .
 
-      - name: Show snap package
-        run: find . -maxdepth 1 -name "*.snap" -ls
+      - name: Smoke test installed snap
+        env:
+          SNAP_FILE: ${{ steps.build.outputs.snap }}
+        run: |
+          sudo snap install --dangerous "$SNAP_FILE"
+          /snap/bin/grin --version
+          mkdir -p "$HOME/snap/grin/common"
+          TMPDIR="$HOME/snap/grin/common" sh .github/scripts/smoke.sh /snap/bin/grin
 
-      - name: Upload snap artifact
+      - name: Prepare artifact
+        env:
+          SNAP_FILE: ${{ steps.build.outputs.snap }}
+        run: |
+          asset=grin-${BUILD_LABEL}-linux-${{ matrix.arch }}.snap
+          mv "$SNAP_FILE" "$asset"
+          openssl sha256 "$asset" > "${asset}-sha256sum.txt"
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
-          name: grin-snap
-          path: "*.snap"
+          name: snap-${{ matrix.arch }}
+          path: |
+            grin-${{ env.BUILD_LABEL }}-linux-${{ matrix.arch }}.snap
+            grin-${{ env.BUILD_LABEL }}-linux-${{ matrix.arch }}.snap-sha256sum.txt
           if-no-files-found: error
-
-  telegram-notify:
-    name: Telegram Notification
-    needs: [build-snap]
-    if: always()
-    uses: ./.github/workflows/telegram.yaml
-    secrets: inherit
-    with:
-      title: Grin Snap
-      status: ${{ needs.build-snap.result }}
-      details: |
-        <b>Package:</b> ${{ needs.build-snap.result }}
-      artifact_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      commit_message: ${{ github.event.head_commit.message }}
+          retention-days: 14
