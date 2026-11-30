@@ -46,15 +46,26 @@ jobs:
           sed "s/SNAP_GRADE/$grade/" .packaging/snaps/snapcraft.yaml > snap/snapcraft.yaml
 
       - name: Build snap package
+        id: build
         uses: snapcore/action-build@v1
         with:
           path: .
 
-      - name: Prepare artifact
+      - name: Smoke test installed snap
+        env:
+          SNAP_FILE: ${{ steps.build.outputs.snap }}
         run: |
-          snap=$(find . -maxdepth 1 -name "*.snap" -print -quit)
+          sudo snap install --dangerous "$SNAP_FILE"
+          /snap/bin/grin --version
+          mkdir -p "$HOME/snap/grin/common"
+          TMPDIR="$HOME/snap/grin/common" sh .github/scripts/smoke.sh /snap/bin/grin
+
+      - name: Prepare artifact
+        env:
+          SNAP_FILE: ${{ steps.build.outputs.snap }}
+        run: |
           asset=grin-${BUILD_LABEL}-linux-${{ matrix.arch }}.snap
-          mv "$snap" "$asset"
+          mv "$SNAP_FILE" "$asset"
           openssl sha256 "$asset" > "${asset}-sha256sum.txt"
 
       - name: Upload artifact
