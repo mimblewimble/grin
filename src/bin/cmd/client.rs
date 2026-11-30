@@ -140,11 +140,19 @@ impl HTTPNodeClient {
 	}
 
 	fn show_mining_status(&self) -> Result<(), Error> {
+		println!();
+		if term::stdout().is_none() {
+			return Err(Error::TerminalError("Could not open terminal".to_string()));
+		}
 		let status =
 			self.send_json_request::<MiningStatus>("get_mining_status", &serde_json::Value::Null)?;
 
-		println!("Grin Mining Status");
-		println!("--------------------------");
+		let mut t = term::stdout().unwrap();
+		t.fg(term::color::MAGENTA).unwrap();
+		writeln!(t, "Grin Mining Status").unwrap();
+		writeln!(t, "--------------------------").unwrap();
+		t.reset().unwrap();
+
 		println!("Mining server enabled: {}", status.is_enabled);
 		println!("Mining server running: {}", status.is_running);
 		println!("Active workers:        {}", status.num_workers);
@@ -250,12 +258,13 @@ pub fn client_command(client_args: &ArgMatches<'_>, global_config: GlobalConfig)
 		("status", Some(_)) => {
 			node_client.show_status();
 		}
-		("miningstatus", Some(_)) => {
-			if node_client.show_mining_status().is_err() {
-				eprintln!("Failed to get mining status");
+		("miningstatus", Some(_)) => match node_client.show_mining_status() {
+			Ok(_) => {}
+			Err(e) => {
+				eprintln!("Failed to get mining status: {:?}", e);
 				return 1;
 			}
-		}
+		},
 		("listconnectedpeers", Some(_)) => {
 			node_client.list_connected_peers();
 		}
@@ -298,4 +307,7 @@ pub fn client_command(client_args: &ArgMatches<'_>, global_config: GlobalConfig)
 enum Error {
 	/// RPC Error
 	RPCError,
+	#[allow(unused)]
+	/// Terminal Error
+	TerminalError(String),
 }
