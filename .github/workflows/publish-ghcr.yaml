@@ -8,7 +8,6 @@ on:
         value: ${{ jobs.merge.outputs.image }}
 
 env:
-  GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
   DOCKER_BUILD_RECORD_UPLOAD: false
 
 permissions:
@@ -34,6 +33,7 @@ jobs:
         run: |
           platform=${{ matrix.platform }}
           echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+          echo "GHCR_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
       - name: Docker meta
         id: meta
@@ -122,6 +122,7 @@ jobs:
       - name: Generate image tag
         id: vars
         run: |
+          echo "GHCR_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
           case "$GITHUB_REF" in
             refs/tags/v*)
               version=${GITHUB_REF_NAME#v}
