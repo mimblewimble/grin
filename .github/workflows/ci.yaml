@@ -10,7 +10,7 @@ jobs:
         with:
           submodules: recursive
       - run: rustup toolchain install 1.99.0 --profile minimal --component clippy
-      - run: cargo +1.99.0 clippy --workspace --all-targets -- -D warnings
+      - run: cargo +1.99.0 clippy -p 'grin*' --all-targets --no-deps -- -D warnings
       - name: Check Tor
         run: |
           git submodule update --init tor/arti
@@ -24,7 +24,7 @@ jobs:
         with:
           submodules: recursive
       - name: Tests
-        run: cargo test --release --all --locked
+        run: cargo test --release -p 'grin*' --locked
       - name: Test Tor
         run: |
           sudo apt-get update && sudo apt-get install -y libsqlite3-dev
@@ -55,7 +55,7 @@ jobs:
         with:
           submodules: recursive
       - name: Tests
-        run: cargo test --release --all --locked --target ${{ matrix.target }}
+        run: cargo test --release -p 'grin*' --locked --target ${{ matrix.target }}
 
   macos-tests:
     name: macOS Tests
@@ -67,7 +67,7 @@ jobs:
         with:
           submodules: recursive
       - name: Tests
-        run: cargo test --release --all --locked
+        run: cargo test --release -p 'grin*' --locked
       - name: Test Tor
         run: |
           git submodule update --init tor/arti
@@ -86,7 +86,7 @@ jobs:
         with:
           submodules: recursive
       - name: Tests
-        run: cargo test --release --all --locked
+        run: cargo test --release -p 'grin*' --locked
       - name: Test Tor
         run: |
           git submodule update --init tor/arti
@@ -115,7 +115,7 @@ jobs:
             install: sudo pkg_add rust git cmake pkgconf gmake curl
             host: 192.168.178.146
             key: openbsd_ci
-            test: ulimit -n 1024 && cargo test --release --all --locked -- --test-threads=1
+            test: ulimit -n 1024 && cargo test --release -p 'grin*' --locked -- --test-threads=1
           - name: FreeBSD
             os: freebsd
             version: "14.4"
@@ -124,7 +124,7 @@ jobs:
             install: sudo pkg install -y rust git cmake pkgconf gmake curl
             host: 192.168.178.147
             key: freebsd_ci
-            test: cargo test --release --all --locked
+            test: cargo test --release -p 'grin*' --locked
     steps:
       - uses: actions/checkout@v6
         with:
@@ -146,7 +146,7 @@ jobs:
 
       - name: Tests
         if: github.repository != 'wiesche89/grin' || github.event_name != 'push'
-        run: cargo test --release --all --locked
+        run: cargo test --release -p 'grin*' --locked
 
       - name: Tests on ${{ matrix.name }} VM
         if: github.repository == 'wiesche89/grin' && github.event_name == 'push'
