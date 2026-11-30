@@ -29,15 +29,17 @@ fi
 node_pid=$!
 
 # Wait up to one minute for the owner API.
-attempt=0
-while [ "$attempt" -lt 60 ]; do
+deadline=$(($(date +%s) + 60))
+while [ "$(date +%s)" -lt "$deadline" ]; do
 	if ! kill -0 "$node_pid" 2>/dev/null; then
 		cat node.log
 		exit 1
 	fi
 	if [ -f .api_secret ]; then
 		secret=$(head -n 1 .api_secret)
-		response=$(curl --noproxy '*' -fsS \
+		remaining=$((deadline - $(date +%s)))
+		[ "$remaining" -gt 0 ] || break
+		response=$(curl --noproxy '*' --max-time "$remaining" -fsS \
 			--user "grin:$secret" \
 			--header 'Content-Type: application/json' \
 			--data '{"jsonrpc":"2.0","method":"get_status","params":null,"id":1}' \
@@ -47,7 +49,6 @@ while [ "$attempt" -lt 60 ]; do
 			exit 0
 		fi
 	fi
-	attempt=$((attempt + 1))
 	sleep 1
 done
 
