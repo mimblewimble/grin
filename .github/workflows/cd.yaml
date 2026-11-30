@@ -53,7 +53,7 @@ jobs:
   linux-release:
     needs: version
     name: Linux Release
-    runs-on: ${{ github.repository == 'wiesche89/grin' && 'linux-gnu-x64' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
@@ -91,7 +91,7 @@ jobs:
   linux-musl:
     needs: version
     name: Linux musl ${{ matrix.arch }}
-    runs-on: ${{ github.repository == 'wiesche89/grin' && matrix.arch == 'x86_64' && 'linux-musl-x64' || matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     container:
       image: ${{ matrix.image }}
     strategy:
@@ -152,7 +152,7 @@ jobs:
   bsd:
     needs: version
     name: ${{ matrix.name }} x86_64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     defaults:
       run:
@@ -164,24 +164,17 @@ jobs:
           - name: OpenBSD
             os: openbsd
             version: "7.9"
-            runner: ${{ github.repository == 'wiesche89/grin' && 'openbsd-x64' || 'ubuntu-24.04' }}
             install: sudo pkg_add rust git cmake pkgconf gmake curl
-            host: 192.168.178.146
-            key: openbsd_ci
           - name: FreeBSD
             os: freebsd
             version: "14.4"
-            runner: ${{ github.repository == 'wiesche89/grin' && 'freebsd-x64' || 'ubuntu-24.04' }}
             install: sudo pkg install -y rust git cmake pkgconf gmake curl
-            host: 192.168.178.147
-            key: freebsd_ci
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
 
       - name: Start ${{ matrix.name }}
-        if: github.repository != 'wiesche89/grin'
         uses: cross-platform-actions/action@v1.3.0
         with:
           operating_system: ${{ matrix.os }}
@@ -191,65 +184,28 @@ jobs:
           environment_variables: BUILD_LABEL
 
       - name: Install dependencies
-        if: github.repository != 'wiesche89/grin'
         run: ${{ matrix.install }}
 
       - name: Build
-        if: github.repository != 'wiesche89/grin'
         run: cargo build --release --locked
 
       - name: Check binary
-        if: github.repository != 'wiesche89/grin'
         run: |
           file target/release/grin
           target/release/grin --version
 
       - name: Smoke test
-        if: github.repository != 'wiesche89/grin'
         run: sh .github/scripts/smoke.sh "$PWD/target/release/grin"
 
       - name: Archive
-        if: github.repository != 'wiesche89/grin'
         run: |
           cd target/release
           tar -czf "grin-${BUILD_LABEL}-${{ matrix.os }}-x86_64.tar.gz" grin
 
       - name: Create checksum
-        if: github.repository != 'wiesche89/grin'
         run: |
           cd target/release
           openssl sha256 "grin-${BUILD_LABEL}-${{ matrix.os }}-x86_64.tar.gz" > "grin-${BUILD_LABEL}-${{ matrix.os }}-x86_64-sha256sum.txt"
-
-      - name: Build on ${{ matrix.name }} VM
-        if: github.repository == 'wiesche89/grin'
-        shell: bash
-        run: |
-          ssh -i ~/.ssh/${{ matrix.key }} runner@${{ matrix.host }} \
-            sh -s -- "$GITHUB_SHA" "$BUILD_LABEL" "${{ matrix.os }}" <<'EOF'
-          set -e
-          commit=$1
-          label=$2
-          os=$3
-          cd /home/runner/grin
-          git fetch --quiet origin "$commit"
-          git checkout --quiet --force --detach "$commit"
-          if [ "$os" = openbsd ]; then
-            ulimit -n 1024
-          fi
-          cargo build --release --locked
-          file target/release/grin
-          target/release/grin --version
-          sh .github/scripts/smoke.sh "$PWD/target/release/grin"
-          cd target/release
-          archive=grin-${label}-${os}-x86_64.tar.gz
-          tar -czf "$archive" grin
-          openssl sha256 "$archive" > "grin-${label}-${os}-x86_64-sha256sum.txt"
-          EOF
-          mkdir -p target/release
-          scp -i ~/.ssh/${{ matrix.key }} \
-            runner@${{ matrix.host }}:/home/runner/grin/target/release/grin-${BUILD_LABEL}-${{ matrix.os }}-x86_64.tar.gz \
-            runner@${{ matrix.host }}:/home/runner/grin/target/release/grin-${BUILD_LABEL}-${{ matrix.os }}-x86_64-sha256sum.txt \
-            target/release/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -345,7 +301,7 @@ jobs:
   windows-release:
     needs: version
     name: Windows Release
-    runs-on: ${{ github.repository == 'wiesche89/grin' && 'windows-x64' || 'windows-2022' }}
+    runs-on: windows-2022
     env:
       CC_x86_64_pc_windows_msvc: clang-cl
       ROARING_ARCH: x86-64-v2

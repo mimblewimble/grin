@@ -17,7 +17,7 @@ jobs:
           cargo +1.99.0 clippy --locked --manifest-path tor/Cargo.toml --all-targets --no-deps -- -D warnings
   linux-tests:
     name: Linux Tests
-    runs-on: ${{ github.repository == 'wiesche89/grin' && github.event_name == 'push' && 'linux-gnu-x64' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     needs: clippy
     steps:
       - uses: actions/checkout@v6
@@ -35,7 +35,7 @@ jobs:
   musl-tests:
     needs: clippy
     name: Linux musl ${{ matrix.arch }} Tests
-    runs-on: ${{ github.repository == 'wiesche89/grin' && github.event_name == 'push' && matrix.arch == 'x86_64' && 'linux-musl-x64' || matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     container:
       image: ${{ matrix.image }}
     strategy:
@@ -75,7 +75,7 @@ jobs:
 
   windows-tests:
     name: Windows Tests
-    runs-on: ${{ github.repository == 'wiesche89/grin' && github.event_name == 'push' && 'windows-x64' || 'windows-2022' }}
+    runs-on: windows-2022
     needs: clippy
     env:
       CC_x86_64_pc_windows_msvc: clang-cl
@@ -95,7 +95,7 @@ jobs:
   bsd-tests:
     needs: clippy
     name: ${{ matrix.name }} Tests
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     concurrency:
       group: bsd-${{ matrix.os }}
@@ -110,50 +110,30 @@ jobs:
           - name: OpenBSD
             os: openbsd
             version: "7.9"
-            runner: ${{ github.repository == 'wiesche89/grin' && github.event_name == 'push' && 'openbsd-x64' || 'ubuntu-24.04' }}
-            memory: ${{ github.repository == 'wiesche89/grin' && github.event_name == 'push' && '12G' || '6G' }}
             install: sudo pkg_add rust git cmake pkgconf gmake curl
-            host: 192.168.178.146
-            key: openbsd_ci
-            test: ulimit -n 1024 && cargo test --release -p 'grin*' --locked -- --test-threads=1
           - name: FreeBSD
             os: freebsd
             version: "14.4"
-            runner: ${{ github.repository == 'wiesche89/grin' && github.event_name == 'push' && 'freebsd-x64' || 'ubuntu-24.04' }}
-            memory: 6G
             install: sudo pkg install -y rust git cmake pkgconf gmake curl
-            host: 192.168.178.147
-            key: freebsd_ci
-            test: cargo test --release -p 'grin*' --locked
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
 
       - name: Start ${{ matrix.name }}
-        if: github.repository != 'wiesche89/grin' || github.event_name != 'push'
         uses: cross-platform-actions/action@v1.3.0
         with:
           operating_system: ${{ matrix.os }}
           architecture: x86-64
           version: ${{ matrix.version }}
           cpu_count: 4
-          memory: ${{ matrix.memory }}
+          memory: 6G
 
       - name: Install dependencies
-        if: github.repository != 'wiesche89/grin' || github.event_name != 'push'
         run: ${{ matrix.install }}
 
       - name: Tests
-        if: github.repository != 'wiesche89/grin' || github.event_name != 'push'
         run: cargo test --release -p 'grin*' --locked
-
-      - name: Tests on ${{ matrix.name }} VM
-        if: github.repository == 'wiesche89/grin' && github.event_name == 'push'
-        shell: bash
-        run: |
-          ssh -i ~/.ssh/${{ matrix.key }} runner@${{ matrix.host }} \
-            "cd /home/runner/grin && git fetch --quiet origin $GITHUB_SHA && git checkout --quiet --force --detach $GITHUB_SHA && ${{ matrix.test }}"
 
   telegram-notify:
     name: Telegram Notification
