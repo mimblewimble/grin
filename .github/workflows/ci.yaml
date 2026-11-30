@@ -7,7 +7,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
       - run: rustup toolchain install 1.99.0 --profile minimal --component clippy
       - run: cargo +1.99.0 clippy --workspace --all-targets -- -D warnings
       - name: Check Tor
@@ -20,7 +21,8 @@ jobs:
     needs: clippy
     steps:
       - uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
       - name: Tests
         run: cargo test --release --all --locked
       - name: Test Tor
@@ -50,7 +52,8 @@ jobs:
             image: messense/rust-musl-cross:aarch64-musl@sha256:ecae5dd62d1c938c14f8071d36c16fa699860aace03bfb5284fb1216474d2643
     steps:
       - uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
       - name: Tests
         run: cargo test --release --all --locked --target ${{ matrix.target }}
 
@@ -61,7 +64,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
       - name: Tests
         run: cargo test --release --all --locked
       - name: Test Tor
@@ -79,7 +83,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
       - name: Tests
         run: cargo test --release --all --locked
       - name: Test Tor
@@ -122,7 +127,8 @@ jobs:
             test: cargo test --release --all --locked
     steps:
       - uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
 
       - name: Start ${{ matrix.name }}
         if: github.repository != 'wiesche89/grin' || github.event_name != 'push'

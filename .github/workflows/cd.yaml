@@ -56,7 +56,8 @@ jobs:
     runs-on: ${{ github.repository == 'wiesche89/grin' && 'linux-gnu-x64' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
 
       - name: Build
         run: cargo build --release --locked
@@ -107,7 +108,8 @@ jobs:
             image: messense/rust-musl-cross:aarch64-musl@sha256:ecae5dd62d1c938c14f8071d36c16fa699860aace03bfb5284fb1216474d2643
     steps:
       - uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -175,7 +177,8 @@ jobs:
             key: freebsd_ci
     steps:
       - uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
 
       - name: Start ${{ matrix.name }}
         if: github.repository != 'wiesche89/grin'
@@ -268,7 +271,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
 
       - name: Build
         run: cargo build --release --locked --target x86_64-apple-darwin
@@ -306,7 +310,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
 
       - name: Build
         run: cargo build --release --locked
@@ -347,7 +352,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-        submodules: recursive
+        with:
+          submodules: recursive
 
       - name: Build
         run: cargo build --release --locked
