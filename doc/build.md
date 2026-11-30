@@ -44,6 +44,7 @@ brew install openssl
 
 ```sh
 git clone https://github.com/mimblewimble/grin.git
+git submodule update --init --recursive --remote
 cd grin
 cargo build --release
 ```
