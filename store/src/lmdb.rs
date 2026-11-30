@@ -559,7 +559,7 @@ impl Store {
 		let _tx_counter = self.enter_tx();
 
 		let res = {
-			let d = deser_mode.unwrap_or_default();
+			let d = deser_mode.unwrap_or(DeserializationMode::Full);
 			match self.env.read_txn() {
 				Ok(read) => self.get_with(db_key, key, &read, |_, mut data| {
 					ser::deserialize(&mut data, self.protocol_version(), d).map_err(From::from)
@@ -800,7 +800,7 @@ impl<'a> Batch<'a> {
 		key: &[u8],
 		deser_mode: Option<DeserializationMode>,
 	) -> Result<Option<T>, Error> {
-		let d = deser_mode.unwrap_or_default();
+		let d = deser_mode.unwrap_or(DeserializationMode::Full);
 		self.get_with(db_key, key, |_, mut data| {
 			match ser::deserialize(&mut data, self.protocol_version(), d) {
 				Ok(res) => Ok(res),

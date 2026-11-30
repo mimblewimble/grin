@@ -11,7 +11,7 @@ edition = "2021"
 [dependencies]
 byteorder = "1"
 croaring = "1.0.1"
-heed = { path = "heed/heed" }
+heed = { path = "heed/heed", version = "0.22.1" }
 memmap = "0.7"
 tempfile = "3.1"
 thiserror = "1"
