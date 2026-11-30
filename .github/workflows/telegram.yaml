@@ -42,7 +42,7 @@ on:
     types: [opened, reopened, ready_for_review, closed]
     branches: [master, staging]
   issues:
-    types: [opened, reopened]
+    types: [opened, reopened, closed]
 
 permissions:
   contents: read
