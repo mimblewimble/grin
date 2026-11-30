@@ -348,9 +348,9 @@ jobs:
     needs: version
     name: Docker
     uses: ./.github/workflows/publish-ghcr.yaml
-    permissions:
-      contents: read
-      packages: write
+    secrets:
+      GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
 
   snap:
     needs: version
