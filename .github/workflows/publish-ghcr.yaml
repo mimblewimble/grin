@@ -111,6 +111,9 @@ jobs:
             refs/tags/v*)
               version=${GITHUB_REF_NAME#v}
               version=${version//+/_}
+              if [[ "${GITHUB_REF_NAME%%+*}" != *-* ]]; then
+                echo "latest=true" >> "$GITHUB_OUTPUT"
+              fi
               ;;
             refs/heads/master) version=latest ;;
             refs/heads/staging) version=staging ;;
@@ -129,6 +132,7 @@ jobs:
           images: ${{ env.GHCR_IMAGE }}
           tags: |
             type=raw,value=${{ steps.vars.outputs.version }},enable=true
+            type=raw,value=latest,enable=${{ steps.vars.outputs.latest == 'true' }},priority=100
 
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
