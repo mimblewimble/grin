@@ -16,6 +16,7 @@ use crate::{Error, ServiceStatus, SERVICE_STATUS};
 
 use futures::StreamExt;
 use std::time::{Duration, Instant};
+use tor_hsservice::status::State::DegradedUnreachable;
 use tor_hsservice::status::{Problem as OnionServiceProblem, State as OnionServiceState};
 use tor_hsservice::RunningOnionService;
 use tor_rtcompat::{Runtime, SleepProviderExt, SpawnExt};
@@ -143,7 +144,8 @@ fn update_status(status: &mut ServiceStatus, state: OnionServiceState, problem: 
 		DegradedReachable => ServiceStatus::Degraded,
 		Recovering => ServiceStatus::Recovering,
 		Bootstrapping => ServiceStatus::Publishing,
-		Broken | DegradedUnreachable => ServiceStatus::Errored(Error::Generic(
+		DegradedUnreachable => ServiceStatus::DegradedUnreachable,
+		Broken => ServiceStatus::Errored(Error::Generic(
 			problem
 				.map(str::to_owned)
 				.unwrap_or_else(|| format!("Onion service is {:?}", state)),

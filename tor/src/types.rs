@@ -60,6 +60,7 @@ pub enum ServiceStatus {
 	Publishing,
 	Running,
 	Degraded,
+	DegradedUnreachable,
 	Recovering,
 	Errored(Error),
 	Stopped,
