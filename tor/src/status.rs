@@ -186,7 +186,9 @@ mod tests {
 		assert!(matches!(status, ServiceStatus::Publishing));
 		update_status(&mut status, Recovering, None);
 		assert!(matches!(status, ServiceStatus::Recovering));
-		update_status(&mut status, DegradedUnreachable, Some("upload failed"));
+		update_status(&mut status, DegradedUnreachable, None);
+		assert!(matches!(status, ServiceStatus::DegradedUnreachable));
+		update_status(&mut status, Broken, Some("upload failed"));
 		assert!(
 			matches!(status, ServiceStatus::Errored(Error::Generic(ref e)) if e == "upload failed")
 		);
