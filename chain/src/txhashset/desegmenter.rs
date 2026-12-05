@@ -496,7 +496,7 @@ impl Desegmenter {
 			);
 			// Advance iterator to next expected segment
 			for id in identifier_iter {
-				if id.segment_pos_range(self.bitmap_mmr_size).1 > local_pmmr_size
+				if id.segment_pos_range(self.bitmap_mmr_size).1 >= local_pmmr_size
 					&& !self.has_bitmap_segment_with_id(id)
 				{
 					return_vec.push(SegmentTypeIdentifier::new(SegmentType::Bitmap, id));
