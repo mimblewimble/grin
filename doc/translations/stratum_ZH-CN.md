@@ -1,6 +1,6 @@
 # Grin Stratum RPC 协议
 
-*阅读其它语言版本: [Korean](../stratum_KR.md)，[English](stratum.md).*
+*阅读其它语言版本: [Korean](stratum_KR.md)，[English](../stratum.md).*
 
 本文说明在 Grin 部署目前的 Stratum RPC 协议。
 
