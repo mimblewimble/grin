@@ -362,7 +362,7 @@ fn ser_round_trip() {
 	// With optimization, only 1 hash is needed (at pruning boundary) instead of 7
 	assert_eq!(
 		cursor.position(),
-		(9) + (8 + 1 * (8 + 32)) + (8 + 6 * (8 + 16)) + (8 + 2 * 32)
+		(9) + (8 + (8 + 32)) + (8 + 6 * (8 + 16)) + (8 + 2 * 32)
 	);
 	cursor.set_position(0);
 
