@@ -17,7 +17,7 @@
 //! configuration parameters anywhere
 
 /// Maximum number of in-flight header segment requests.
-pub const MAX_IN_FLIGHT_SEGMENTS: usize = 8;
+pub const MAX_IN_FLIGHT_SEGMENTS: usize = 12;
 
 /// Maximum number of header segment requests to send per sync tick.
 pub const MAX_REQUESTS_PER_TICK: usize = 8;

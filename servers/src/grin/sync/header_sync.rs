@@ -622,12 +622,11 @@ fn pihd_peer_key(
 	outbound: bool,
 	lookahead: bool,
 	now: DateTime<Utc>,
-) -> (bool, bool, i64) {
+) -> (bool, i64, bool) {
 	let response = response.filter(|(_, received)| {
 		*received + Duration::seconds(pihd_params::PEER_FAILURE_WINDOW_SECS) > now
 	});
 	(
-		pending >= pihd_params::MAX_IN_FLIGHT_SEGMENTS_PER_PEER,
 		!outbound,
 		response
 			.map(|(ms, _)| ms.max(1).saturating_mul(pending as i64 + 1))
@@ -636,6 +635,7 @@ fn pihd_peer_key(
 			} else {
 				i64::MAX
 			}),
+		pending >= pihd_params::MAX_IN_FLIGHT_SEGMENTS_PER_PEER,
 	)
 }
 
@@ -696,11 +696,12 @@ mod test {
 		let key =
 			|ms, pending, outbound| pihd_peer_key(Some((ms, now)), pending, outbound, true, now);
 		assert!(key(15_000, 0, true) < key(100, 0, false));
-		assert!(key(15_000, 0, false) < key(100, 2, true));
+		assert!(key(100, 2, true) < key(15_000, 0, false));
 		assert!(key(15_000, 2, true) < key(100, 2, false));
 		assert!(key(15_000, 0, true) < pihd_peer_key(None, 0, false, true, now));
 		let fast = key(100, 1, true);
 		assert!(fast < key(15_000, 0, true));
+		assert!(key(300, 4, true) < key(2_000, 0, true));
 		assert!(key(120, 0, true) < fast);
 		assert!(pihd_peer_key(None, 0, true, true, now) < key(0, 0, true));
 		assert!(fast < pihd_peer_key(None, 0, true, false, now));
