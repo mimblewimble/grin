@@ -491,19 +491,23 @@ impl StateSync {
 				self.set_earliest_zero_pibd_peer_time(None)
 			}
 
-			// Choose a random "most work" peer, excluding peer from stale/retry segment
-			// and preferring outbound if at all possible.
+			let peer_score = |p: &Arc<Peer>| {
+				let pending = sync_state.pending_pibd_segments_from(p.info.addr.0);
+				pibd_peer_score(p.info.live_info.read().pibd_response, pending, Utc::now())
+			};
 			let peer = available_pibd_peers()
 				.outbound()
 				.with_filter(peer_usable)
 				.exclude(*excluded_peer)
-				.choose_random()
+				.into_iter()
+				.min_by_key(&peer_score)
 				.or_else(|| {
 					available_pibd_peers()
 						.inbound()
 						.with_filter(peer_usable)
 						.exclude(*excluded_peer)
-						.choose_random()
+						.into_iter()
+						.min_by_key(&peer_score)
 				});
 			if let Some(p) = peer {
 				// add to list of segments that are being tracked
@@ -642,5 +646,33 @@ impl StateSync {
 		self.prev_state_sync = None;
 		self.state_sync_peer = None;
 		self.last_pibd_progress_check = None;
+	}
+}
+
+fn pibd_peer_score(
+	response: Option<(i64, DateTime<Utc>)>,
+	pending: usize,
+	now: DateTime<Utc>,
+) -> i64 {
+	response
+		.filter(|(_, received)| {
+			*received + Duration::seconds(pibd_params::SEGMENT_REQUEST_TIMEOUT_SECS * 4) > now
+		})
+		.map(|(ms, _)| ms.max(1).saturating_mul(pending as i64 + 1))
+		.unwrap_or(if pending == 0 { 0 } else { i64::MAX })
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	#[test]
+	fn pibd_peer_order() {
+		let now = Utc::now();
+		let score = |ms, pending| pibd_peer_score(Some((ms, now)), pending, now);
+		assert!(score(100, 1) < score(1_000, 0));
+		assert!(score(100, 2) > score(200, 0));
+		assert!(pibd_peer_score(None, 0, now) < score(100, 0));
+		assert!(pibd_peer_score(None, 1, now) > score(1_000, 0));
 	}
 }

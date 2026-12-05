@@ -875,11 +875,11 @@ where
 			);
 			return Ok(false);
 		}
-		let archive_hash = if let Some(hash) = self
+		let request = if let Some(request) = self
 			.sync_state
-			.get_pibd_segment_archive_hash(&segment_id, peer_info.addr.0)
+			.pibd_segment_request(&segment_id, peer_info.addr.0)
 		{
-			hash
+			request
 		} else {
 			debug!(
 				"ignoring unsolicited PIBD segment {:?} from {}",
@@ -887,6 +887,9 @@ where
 			);
 			return Ok(true);
 		};
+		let archive_hash = request.archive_hash;
+		let received = Utc::now();
+		let response_ms = (received - request.request_time).num_milliseconds();
 		let queued = QueuedPIBDSegment {
 			peer_addr: peer_info.addr.0,
 			archive_hash,
@@ -897,6 +900,9 @@ where
 			.try_send(NetAdapterWorkerMessage::PIBDSegment(queued))
 		{
 			Ok(()) => {
+				if response_ms >= 0 {
+					peer_info.live_info.write().pibd_response = Some((response_ms, received));
+				}
 				self.sync_state.remove_pibd_segment_for_archive(
 					&segment_id,
 					peer_info.addr.0,

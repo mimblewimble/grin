@@ -665,17 +665,17 @@ impl SyncState {
 		});
 	}
 
-	/// Return the archive hash for a pending request from the given peer.
-	pub fn get_pibd_segment_archive_hash(
+	/// Return the pending request from the given peer
+	pub fn pibd_segment_request(
 		&self,
 		id: &SegmentTypeIdentifier,
 		peer_addr: SocketAddr,
-	) -> Option<Hash> {
+	) -> Option<PIBDSegmentContainer> {
 		self.requested_pibd_segments
 			.read()
 			.iter()
 			.find(|i| &i.identifier == id && i.last_peer == Some(peer_addr))
-			.map(|i| i.archive_hash)
+			.cloned()
 	}
 
 	/// Remove segments with request timestamps less than cutoff time
@@ -773,6 +773,15 @@ impl SyncState {
 	/// Amount of currently pending PIBD segment requests
 	pub fn pending_pibd_segment_count(&self) -> usize {
 		self.requested_pibd_segments.read().len()
+	}
+
+	/// Count pending PIBD requests for a peer
+	pub fn pending_pibd_segments_from(&self, peer_addr: SocketAddr) -> usize {
+		self.requested_pibd_segments
+			.read()
+			.iter()
+			.filter(|req| req.last_peer == Some(peer_addr))
+			.count()
 	}
 
 	/// Amount of pending PIHD segment requests
@@ -1526,7 +1535,7 @@ mod tests {
 	}
 
 	#[test]
-	fn get_pibd_segment_archive_hash() {
+	fn pibd_segment_request() {
 		let sync_state = SyncState::new();
 		let id = SegmentTypeIdentifier::new(
 			SegmentType::Kernel,
@@ -1538,7 +1547,9 @@ mod tests {
 		sync_state.add_pibd_segment(&id, peer_addr, archive_hash);
 
 		assert_eq!(
-			sync_state.get_pibd_segment_archive_hash(&id, peer_addr),
+			sync_state
+				.pibd_segment_request(&id, peer_addr)
+				.map(|req| req.archive_hash),
 			Some(archive_hash)
 		);
 		assert!(sync_state.contains_pibd_segment(&id));
