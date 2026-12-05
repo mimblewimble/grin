@@ -685,16 +685,7 @@ impl Desegmenter {
 			self.bitmap_mmr_leaf_count
 		);
 		// Total size of Bitmap PMMR
-		self.bitmap_mmr_size =
-			1 + *pmmr::peaks(pmmr::insertion_to_pmmr_index(self.bitmap_mmr_leaf_count))
-				.last()
-				.unwrap_or(
-					pmmr::peaks(pmmr::insertion_to_pmmr_index(
-						self.bitmap_mmr_leaf_count - 1,
-					))
-					.last()
-					.unwrap(),
-				);
+		self.bitmap_mmr_size = pmmr::insertion_to_pmmr_index(self.bitmap_mmr_leaf_count);
 
 		trace!(
 			"pibd_desegmenter - expected size of bitmap MMR: {}",
