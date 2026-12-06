@@ -43,7 +43,7 @@ bitflags! {
 		const SYNC = 0b0000_0010;
 		/// Block validation on a block we mined ourselves
 		const MINE = 0b0000_0100;
-		/// Proof of work was verified while reading untrusted network data.
+		/// Only set for headers already checked by the same PoW verifier
 		const POW_VERIFIED_ON_READ = 0b0000_1000;
 	}
 }

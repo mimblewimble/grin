@@ -598,7 +598,7 @@ enum_from_primitive! {
 pub struct PeerLiveInfo {
 	/// Last PIHD response time in milliseconds and when it was received
 	pub pihd_response: Option<(i64, DateTime<Utc>)>,
-	/// Last PIBD response time in milliseconds and when it was received
+	/// Last PIBD response time in ms and receipt timestamp, recorded when queued
 	pub pibd_response: Option<(i64, DateTime<Utc>)>,
 	pub total_difficulty: Difficulty,
 	pub height: u64,
