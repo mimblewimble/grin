@@ -15,6 +15,8 @@
 //! Manages the reconsitution of a txhashset from segments produced by the
 //! segmenter
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::core::core::hash::{Hash, Hashed};
@@ -57,6 +59,9 @@ pub struct Desegmenter {
 	output_segment_cache: Vec<Segment<OutputIdentifier>>,
 	rangeproof_segment_cache: Vec<Segment<RangeProof>>,
 	kernel_segment_cache: Vec<Segment<TxKernel>>,
+	output_segment_sources: HashMap<u64, SocketAddr>,
+	rangeproof_segment_sources: HashMap<u64, SocketAddr>,
+	failed_segment_peer: Option<SocketAddr>,
 
 	bitmap_mmr_leaf_count: u64,
 	bitmap_mmr_size: u64,
@@ -99,6 +104,9 @@ impl Desegmenter {
 			output_segment_cache: vec![],
 			rangeproof_segment_cache: vec![],
 			kernel_segment_cache: vec![],
+			output_segment_sources: HashMap::new(),
+			rangeproof_segment_sources: HashMap::new(),
+			failed_segment_peer: None,
 
 			bitmap_mmr_leaf_count: 0,
 			bitmap_mmr_size: 0,
@@ -122,12 +130,29 @@ impl Desegmenter {
 		self.output_segment_cache = vec![];
 		self.rangeproof_segment_cache = vec![];
 		self.kernel_segment_cache = vec![];
+		self.output_segment_sources.clear();
+		self.rangeproof_segment_sources.clear();
+		self.failed_segment_peer = None;
 		self.bitmap_mmr_leaf_count = 0;
 		self.bitmap_mmr_size = 0;
 		self.bitmap_cache = None;
 		self.bitmap_accumulator = BitmapAccumulator::new();
 		self.latest_block_height = 0;
 		self.calc_bitmap_mmr_sizes();
+	}
+
+	pub(crate) fn record_segment_source(&mut self, id: &SegmentTypeIdentifier, peer: SocketAddr) {
+		let sources = match &id.segment_type {
+			SegmentType::Output => &mut self.output_segment_sources,
+			SegmentType::RangeProof => &mut self.rangeproof_segment_sources,
+			_ => return,
+		};
+		sources.entry(id.identifier.idx).or_insert(peer);
+	}
+
+	/// Return the peer that sent the segment which failed to apply
+	pub fn failed_segment_peer(&self) -> Option<SocketAddr> {
+		self.failed_segment_peer
 	}
 
 	/// Return reference to the header used for validation
@@ -385,6 +410,7 @@ impl Desegmenter {
 	/// Apply next set of segments that are ready to be appended to their respective trees,
 	/// and kick off any validations that can happen.
 	pub fn apply_next_segments(&mut self) -> Result<(), Error> {
+		self.failed_segment_peer = None;
 		let next_bmp_idx = self.next_required_bitmap_segment_index();
 		if let Some(bmp_idx) = next_bmp_idx {
 			if let Some((idx, _seg)) = self
@@ -430,6 +456,7 @@ impl Desegmenter {
 					self.output_segment_cache.len()
 				);
 				self.output_segment_cache = vec![];
+				self.output_segment_sources.clear();
 			}
 			// Check if we can apply the next rangeproof segment
 			if let Some(next_rp_idx) = self.next_required_rangeproof_segment_index() {
@@ -453,6 +480,7 @@ impl Desegmenter {
 					self.rangeproof_segment_cache.len()
 				);
 				self.rangeproof_segment_cache = vec![];
+				self.rangeproof_segment_sources.clear();
 			}
 			// Check if we can apply the next kernel segment
 			if let Some(next_kernel_idx) = self.next_required_kernel_segment_index() {
@@ -496,7 +524,7 @@ impl Desegmenter {
 			);
 			// Advance iterator to next expected segment
 			for id in identifier_iter {
-				if id.segment_pos_range(self.bitmap_mmr_size).1 > local_pmmr_size
+				if id.segment_pos_range(self.bitmap_mmr_size).1 >= local_pmmr_size
 					&& !self.has_bitmap_segment_with_id(id)
 				{
 					return_vec.push(SegmentTypeIdentifier::new(SegmentType::Bitmap, id));
@@ -685,16 +713,7 @@ impl Desegmenter {
 			self.bitmap_mmr_leaf_count
 		);
 		// Total size of Bitmap PMMR
-		self.bitmap_mmr_size =
-			1 + *pmmr::peaks(pmmr::insertion_to_pmmr_index(self.bitmap_mmr_leaf_count))
-				.last()
-				.unwrap_or(
-					pmmr::peaks(pmmr::insertion_to_pmmr_index(
-						self.bitmap_mmr_leaf_count - 1,
-					))
-					.last()
-					.unwrap(),
-				);
+		self.bitmap_mmr_size = pmmr::insertion_to_pmmr_index(self.bitmap_mmr_leaf_count);
 
 		trace!(
 			"pibd_desegmenter - expected size of bitmap MMR: {}",
@@ -827,22 +846,34 @@ impl Desegmenter {
 			segments.len(),
 			segments.first().map(|s| s.identifier().idx).unwrap_or(0)
 		);
+		let indices: Vec<_> = segments.iter().map(|s| s.identifier().idx).collect();
+		let mut failed_idx = None;
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
 		let mut batch = self.store.batch()?;
-		txhashset::extending(
+		let res = txhashset::extending(
 			&mut header_pmmr,
 			&mut txhashset,
 			&mut batch,
 			|ext, _batch| {
 				let extension = &mut ext.extension;
 				for segment in segments {
-					extension.apply_output_segment(segment)?;
+					let idx = segment.identifier().idx;
+					if let Err(e) = extension.apply_output_segment(segment) {
+						failed_idx = Some(idx);
+						return Err(e);
+					}
 				}
 				Ok(())
 			},
-		)?;
-		Ok(())
+		);
+		if let Some(idx) = failed_idx {
+			self.failed_segment_peer = self.output_segment_sources.get(&idx).copied();
+		}
+		for idx in indices {
+			self.output_segment_sources.remove(&idx);
+		}
+		res
 	}
 
 	// Special case here. If the mmr size is 1, this is a fresh chain
@@ -958,22 +989,34 @@ impl Desegmenter {
 			segments.len(),
 			segments.first().map(|s| s.identifier().idx).unwrap_or(0)
 		);
+		let indices: Vec<_> = segments.iter().map(|s| s.identifier().idx).collect();
+		let mut failed_idx = None;
 		let mut header_pmmr = self.header_pmmr.write();
 		let mut txhashset = self.txhashset.write();
 		let mut batch = self.store.batch()?;
-		txhashset::extending(
+		let res = txhashset::extending(
 			&mut header_pmmr,
 			&mut txhashset,
 			&mut batch,
 			|ext, _batch| {
 				let extension = &mut ext.extension;
 				for segment in segments {
-					extension.apply_rangeproof_segment(segment)?;
+					let idx = segment.identifier().idx;
+					if let Err(e) = extension.apply_rangeproof_segment(segment) {
+						failed_idx = Some(idx);
+						return Err(e);
+					}
 				}
 				Ok(())
 			},
-		)?;
-		Ok(())
+		);
+		if let Some(idx) = failed_idx {
+			self.failed_segment_peer = self.rangeproof_segment_sources.get(&idx).copied();
+		}
+		for idx in indices {
+			self.rangeproof_segment_sources.remove(&idx);
+		}
+		res
 	}
 
 	/// Return an identifier for the next segment we need for the rangeproof pmmr

@@ -519,6 +519,11 @@ impl SyncState {
 		} else {
 			Ok(())
 		};
+		if res.is_ok() {
+			if let Some(d) = desegmenter.as_mut() {
+				d.record_segment_source(&segment_id, peer_addr);
+			}
+		}
 		if res.is_err() {
 			warn!(
 				"PIBD segment {:?} from peer {} failed validation",
@@ -659,6 +664,24 @@ impl SyncState {
 		}
 		if rejected_peers.len() > MAX_REJECTED_PIBD_PEERS {
 			rejected_peers.remove(0);
+		}
+	}
+
+	/// Temporarily exclude a peer after a PIBD apply error
+	pub fn reject_pibd_peer_after_apply(&self, peer_addr: SocketAddr) {
+		let mut rejected = self.rejected_pibd_peers.write();
+		if let Some(peer) = rejected.iter_mut().find(|i| i.peer_addr == peer_addr) {
+			peer.reject_time = Utc::now();
+			peer.reject_count = REJECTED_PIBD_PEER_THRESHOLD;
+		} else {
+			rejected.push(RejectedPIBDPeer {
+				peer_addr,
+				reject_time: Utc::now(),
+				reject_count: REJECTED_PIBD_PEER_THRESHOLD,
+			});
+			if rejected.len() > MAX_REJECTED_PIBD_PEERS {
+				rejected.remove(0);
+			}
 		}
 	}
 
