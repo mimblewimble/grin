@@ -273,19 +273,24 @@ fn test_pibd_copy_impl(is_fixture: bool, src_root_dir: &str, dest_root_dir: &str
 
 	let chain = &dest_requestor.chain;
 	let tip = chain.header_head().unwrap();
-	let lookup = |from_height, covered_height| {
-		let header = chain.get_header_by_height(covered_height).unwrap();
+	let lookup = |from_height, output_height, kernel_height| {
+		let output_header = chain.get_header_by_height(output_height).unwrap();
+		let kernel_header = chain.get_header_by_height(kernel_height).unwrap();
 		chain.header_pmmr().read().get_last_covered_header(
-			header.output_mmr_size,
-			header.kernel_mmr_size,
+			output_header.output_mmr_size,
+			kernel_header.kernel_mmr_size,
 			from_height,
 			chain.store(),
 		)
 	};
-	assert_eq!(lookup(0, tip.height).unwrap().hash(), tip.last_block_h);
-	assert!(lookup(tip.height + 1, tip.height).is_none());
+	assert_eq!(
+		lookup(0, tip.height, tip.height).unwrap().hash(),
+		tip.last_block_h
+	);
+	assert!(lookup(tip.height + 1, tip.height, tip.height).is_none());
 	let middle = tip.height / 2;
-	assert_eq!(lookup(0, middle).unwrap().height, middle);
+	assert_eq!(lookup(0, tip.height, middle).unwrap().height, middle);
+	assert_eq!(lookup(0, middle, tip.height).unwrap().height, middle);
 }
 
 #[test]

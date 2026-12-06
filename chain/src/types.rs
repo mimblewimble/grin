@@ -1167,6 +1167,17 @@ mod tests {
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 	#[test]
+	fn preserve_shutdown() {
+		let sync_state = SyncState::new();
+		sync_state.update(SyncStatus::Shutdown);
+
+		sync_state.on_setup(None, None, None, None);
+		assert_eq!(sync_state.status(), SyncStatus::Shutdown);
+		sync_state.on_done();
+		assert_eq!(sync_state.status(), SyncStatus::Shutdown);
+	}
+
+	#[test]
 	fn rejected_pibd_segment_tracking_is_bounded() {
 		let sync_state = SyncState::new();
 
