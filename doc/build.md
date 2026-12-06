@@ -116,6 +116,24 @@ docker run -it -d -v $HOME/.grin:/root/.grin grin
 If you prefer to use a docker named volume, you can pass `-v dotgrin:/root/.grin` instead.
 Using a named volume copies default configurations upon volume creation.
 
+## Snap
+
+The Snap stores its data in `~/snap/grin/current/.grin/`, separate from `~/.grin/`.
+To reuse the configuration and API credentials from an existing node:
+
+```sh
+snap run grin --version
+snap_dir="$HOME/snap/grin/current/.grin/main"
+mkdir -p "$snap_dir"
+install -m 600 "$HOME/.grin/main/grin-server.toml" \
+  "$HOME/.grin/main/.api_secret" "$HOME/.grin/main/.foreign_api_secret" "$snap_dir/"
+```
+
+Update absolute paths in the copied `grin-server.toml`, especially `db_root`,
+`foreign_api_secret_path`, and `log_file_path`. Relative paths such as
+`api_secret_path = ".api_secret"` can stay unchanged. Then start the node with `snap run grin`.
+The Snap will sync from scratch because the commands above do not copy chain data.
+
 ## Cross-platform builds
 
 Rust (cargo) can build grin for many platforms, so in theory running `grin`
