@@ -215,8 +215,11 @@ impl PMMRHandle<BlockHeader> {
 		let mut candidate: Option<BlockHeader> = None;
 		while low < high {
 			let mid = low + (high - low) / 2;
-			let hash = self.get_header_hash_by_height(mid).ok()?;
-			let bh = store.get_block_header(&hash).ok()?;
+			let bh = self
+				.get_header_hash_by_height(mid)
+				.and_then(|hash| store.get_block_header(&hash).map_err(Error::from))
+				.inspect_err(|e| error!("PIBD header lookup at height {}: {}", mid, e))
+				.ok()?;
 			if bh.output_mmr_size <= output_pos && bh.kernel_mmr_size <= kernel_pos {
 				candidate = Some(bh);
 				low = mid + 1;

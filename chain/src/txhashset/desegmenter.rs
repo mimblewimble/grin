@@ -179,9 +179,7 @@ impl Desegmenter {
 		// First take lesser of rangeproof and output mmr sizes
 		let latest_output_size = std::cmp::min(local_output_mmr_size, local_rangeproof_mmr_size);
 
-		// Find first header in which 'output_mmr_size' and 'kernel_mmr_size' are greater than
-		// given sizes
-
+		// Find the last header we have all the data for
 		let res = {
 			let header_pmmr = self.header_pmmr.read();
 			header_pmmr.get_first_header_with(

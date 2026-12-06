@@ -270,6 +270,20 @@ fn test_pibd_copy_impl(is_fixture: bool, src_root_dir: &str, dest_root_dir: &str
 	while !dest_requestor.continue_pibd(&mut previous_requests) {}
 
 	dest_requestor.check_roots();
+
+	let chain = &dest_requestor.chain;
+	let tip = chain.header_head().unwrap();
+	let header = chain.get_block_header(&tip.last_block_h).unwrap();
+	let lookup = |height| {
+		chain.header_pmmr().read().get_first_header_with(
+			header.output_mmr_size,
+			header.kernel_mmr_size,
+			height,
+			chain.store(),
+		)
+	};
+	assert_eq!(lookup(0).unwrap().hash(), tip.last_block_h);
+	assert!(lookup(tip.height + 1).is_none());
 }
 
 #[test]
