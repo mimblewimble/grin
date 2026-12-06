@@ -24,7 +24,7 @@ use crate::codec::{Codec, BODY_IO_TIMEOUT};
 use crate::core::ser::ProtocolVersion;
 use crate::msg::{write_message, Consumed, Message, Msg};
 use crate::types::Error;
-use crate::util::{RateCounter, RwLock};
+use crate::util::{Mutex, RateCounter, RwLock};
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpStream};
@@ -70,9 +70,9 @@ macro_rules! try_break {
 pub struct StopHandle {
 	/// Channel to close the connection
 	stopped: Arc<AtomicBool>,
-	// we need Option to take ownhership of the handle in stop()
-	reader_thread: Option<JoinHandle<()>>,
-	writer_thread: Option<JoinHandle<()>>,
+	reader_finished: Arc<AtomicBool>,
+	// Take ownership of the thread handles on shutdown
+	threads: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
 }
 
 impl StopHandle {
@@ -81,11 +81,14 @@ impl StopHandle {
 		self.stopped.store(true, Ordering::Relaxed);
 	}
 
-	pub fn wait(&mut self) {
-		if let Some(reader_thread) = self.reader_thread.take() {
+	pub fn reader_finished(&self) -> bool {
+		self.reader_finished.load(Ordering::Acquire)
+	}
+
+	pub fn wait(&self) {
+		let threads = self.threads.lock().take();
+		if let Some((reader_thread, writer_thread)) = threads {
 			self.join_thread(reader_thread);
-		}
-		if let Some(writer_thread) = self.writer_thread.take() {
 			self.join_thread(writer_thread);
 		}
 	}
@@ -103,6 +106,14 @@ impl StopHandle {
 				peer_thread.thread().id()
 			);
 		}
+	}
+}
+
+struct ReaderExit(Arc<AtomicBool>);
+
+impl Drop for ReaderExit {
+	fn drop(&mut self) {
+		self.0.store(true, Ordering::Release);
 	}
 }
 
@@ -182,30 +193,28 @@ where
 {
 	let (send_tx, send_rx) = mpsc::sync_channel(SEND_CHANNEL_CAP);
 
-	let stopped = Arc::new(AtomicBool::new(false));
+	let mut stop_handle = StopHandle {
+		stopped: Arc::new(AtomicBool::new(false)),
+		reader_finished: Arc::new(AtomicBool::new(false)),
+		threads: Mutex::new(None),
+	};
 
 	let conn_handle = ConnHandle {
 		send_channel: send_tx,
 	};
 
-	let (reader_thread, writer_thread) = poll(
+	let threads = poll(
 		stream,
 		conn_handle.clone(),
 		version,
 		handler,
 		send_rx,
-		stopped.clone(),
+		&stop_handle,
 		tracker,
 	)?;
 
-	Ok((
-		conn_handle,
-		StopHandle {
-			stopped,
-			reader_thread: Some(reader_thread),
-			writer_thread: Some(writer_thread),
-		},
-	))
+	*stop_handle.threads.get_mut() = Some(threads);
+	Ok((conn_handle, stop_handle))
 }
 
 fn poll<H>(
@@ -214,7 +223,7 @@ fn poll<H>(
 	version: ProtocolVersion,
 	handler: H,
 	send_rx: mpsc::Receiver<Msg>,
-	stopped: Arc<AtomicBool>,
+	stop_handle: &StopHandle,
 	tracker: Arc<Tracker>,
 ) -> io::Result<(JoinHandle<()>, JoinHandle<()>)>
 where
@@ -223,7 +232,9 @@ where
 	// Split out tcp stream out into separate reader/writer halves.
 	let reader = conn.try_clone().expect("clone conn for reader failed");
 	let mut writer = conn.try_clone().expect("clone conn for writer failed");
+	let stopped = stop_handle.stopped.clone();
 	let reader_stopped = stopped.clone();
+	let reader_finished = stop_handle.reader_finished.clone();
 
 	let reader_tracker = tracker.clone();
 	let writer_tracker = tracker;
@@ -231,6 +242,7 @@ where
 	let reader_thread = thread::Builder::new()
 		.name("peer_read".to_string())
 		.spawn(move || {
+			let _exit = ReaderExit(reader_finished);
 			let peer_addr = reader
 				.peer_addr()
 				.map(|a| a.to_string())
