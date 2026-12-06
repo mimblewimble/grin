@@ -97,6 +97,8 @@ pub enum SyncStatus {
 	},
 	/// Downloading the various txhashsets
 	TxHashsetDownload(TxHashsetDownloadStats),
+	/// Validating state after download
+	TxHashsetCompleteStateValidation,
 	/// Setting up before validation
 	TxHashsetSetup {
 		/// number of 'headers' for which kernels have been checked
@@ -830,9 +832,17 @@ impl SyncState {
 	pub fn clear_sync_error(&self) {
 		*self.sync_error.write() = None;
 	}
+
+	fn update_txhashset_status(&self, status: SyncStatus) {
+		self.update_if(status, |current| current != SyncStatus::Shutdown);
+	}
 }
 
 impl TxHashsetWriteStatus for SyncState {
+	fn on_complete_state_validation(&self) {
+		self.update_txhashset_status(SyncStatus::TxHashsetCompleteStateValidation);
+	}
+
 	fn on_setup(
 		&self,
 		headers: Option<u64>,
@@ -840,7 +850,7 @@ impl TxHashsetWriteStatus for SyncState {
 		kernel_pos: Option<u64>,
 		kernel_pos_total: Option<u64>,
 	) {
-		self.update(SyncStatus::TxHashsetSetup {
+		self.update_txhashset_status(SyncStatus::TxHashsetSetup {
 			headers,
 			headers_total,
 			kernel_pos,
@@ -849,25 +859,25 @@ impl TxHashsetWriteStatus for SyncState {
 	}
 
 	fn on_validation_kernels(&self, kernels: u64, kernels_total: u64) {
-		self.update(SyncStatus::TxHashsetKernelsValidation {
+		self.update_txhashset_status(SyncStatus::TxHashsetKernelsValidation {
 			kernels,
 			kernels_total,
 		});
 	}
 
 	fn on_validation_rproofs(&self, rproofs: u64, rproofs_total: u64) {
-		self.update(SyncStatus::TxHashsetRangeProofsValidation {
+		self.update_txhashset_status(SyncStatus::TxHashsetRangeProofsValidation {
 			rproofs,
 			rproofs_total,
 		});
 	}
 
 	fn on_save(&self) {
-		self.update(SyncStatus::TxHashsetSave);
+		self.update_txhashset_status(SyncStatus::TxHashsetSave);
 	}
 
 	fn on_done(&self) {
-		self.update(SyncStatus::TxHashsetDone);
+		self.update_txhashset_status(SyncStatus::TxHashsetDone);
 	}
 }
 
@@ -1071,6 +1081,8 @@ pub trait ChainAdapter {
 /// caller. Functions taking arguments can be called repeatedly to update
 /// those values as the processing progresses.
 pub trait TxHashsetWriteStatus {
+	/// Starting validation of the txhashset after download.
+	fn on_complete_state_validation(&self) {}
 	/// First setup of the txhashset
 	fn on_setup(
 		&self,
@@ -1153,6 +1165,17 @@ mod tests {
 	use super::*;
 	use crate::core::core::{SegmentIdentifier, SegmentType};
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+	#[test]
+	fn preserve_shutdown() {
+		let sync_state = SyncState::new();
+		sync_state.update(SyncStatus::Shutdown);
+
+		sync_state.on_setup(None, None, None, None);
+		assert_eq!(sync_state.status(), SyncStatus::Shutdown);
+		sync_state.on_done();
+		assert_eq!(sync_state.status(), SyncStatus::Shutdown);
+	}
 
 	#[test]
 	fn rejected_pibd_segment_tracking_is_bounded() {

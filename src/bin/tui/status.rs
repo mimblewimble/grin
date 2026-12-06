@@ -103,6 +103,9 @@ impl TUIStatusView {
 					))
 				}
 			}
+			SyncStatus::TxHashsetCompleteStateValidation => {
+				Cow::Borrowed("Sync step 3/7: Validating chain state after download")
+			}
 			SyncStatus::TxHashsetSetup {
 				headers,
 				headers_total,
