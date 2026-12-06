@@ -15,7 +15,7 @@
 //! Adapters connecting new block, new transaction, and accepted transaction
 //! events to consumers of those events.
 
-use crate::util::RwLock;
+use crate::util::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::fs::File;
 use std::net::SocketAddr;
@@ -93,6 +93,7 @@ where
 	peers: OneTime<Weak<p2p::Peers>>,
 	config: ServerConfig,
 	hooks: Vec<Box<dyn NetEvents + Send + Sync>>,
+	legacy_header_batch: Mutex<()>,
 	pihd_header_cache: RwLock<Vec<PihdHeaderSegmentCacheEntry>>,
 	pihd_header_cache_anchor: RwLock<Option<PihdHeaderCacheAnchor>>,
 	header_segment_requests: RwLock<HashMap<SocketAddr, (DateTime<Utc>, usize)>>,
@@ -339,6 +340,8 @@ where
 			return Ok(false);
 		}
 
+		// Serialize legacy batches so each sees the latest sync head
+		let _batch_guard = self.legacy_header_batch.lock();
 		let sync_head = match self.sync_state.status() {
 			SyncStatus::HeaderSync {
 				sync_head,
@@ -777,6 +780,7 @@ where
 			peers: OneTime::new(),
 			config,
 			hooks,
+			legacy_header_batch: Mutex::new(()),
 			pihd_header_cache: RwLock::new(vec![]),
 			pihd_header_cache_anchor: RwLock::new(None),
 			header_segment_requests: RwLock::new(HashMap::new()),
