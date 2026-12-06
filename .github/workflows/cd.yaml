@@ -20,7 +20,11 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yaml
+
   version:
+    needs: ci
     runs-on: ubuntu-latest
     outputs:
       build_label: ${{ steps.tag.outputs.build_label }}
@@ -396,6 +400,7 @@ jobs:
     name: Telegram Notification
     if: always()
     needs:
+      - ci
       - version
       - linux-release
       - linux-musl
@@ -412,6 +417,7 @@ jobs:
       title: Grin CD
       status: ${{ contains(join(needs.*.result, ','), 'failure') && 'failed' || contains(join(needs.*.result, ','), 'cancelled') && 'cancelled' || 'success' }}
       details: |
+        <b>CI:</b> ${{ needs.ci.result }}
         <b>Linux:</b> ${{ needs['linux-release'].result }}
         <b>musl:</b> ${{ needs['linux-musl'].result }}
         <b>BSD:</b> ${{ needs.bsd.result }}
@@ -422,5 +428,5 @@ jobs:
         <b>Snap:</b> ${{ needs.snap.result }}
         <b>Release:</b> ${{ needs.release.result }}
       image: ${{ needs.docker.outputs.image }}
-      artifact_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      artifact_url: ${{ needs.ci.result == 'success' && format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) || '' }}
       commit_message: ${{ github.event.head_commit.message }}
