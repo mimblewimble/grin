@@ -1,5 +1,9 @@
 name: Continuous Integration
-on: [push, pull_request]
+on:
+  pull_request:
+  workflow_call:
+  push:
+    branches-ignore: [master, staging]
 
 jobs:
   clippy:
@@ -13,6 +17,7 @@ jobs:
       - run: cargo +1.99.0 clippy -p 'grin*' --all-targets --no-deps -- -D warnings
       - name: Check Tor
         run: cargo +1.99.0 clippy --locked --manifest-path tor/Cargo.toml --all-targets --no-deps -- -D warnings
+
   linux-tests:
     name: Linux Tests
     runs-on: ubuntu-latest
@@ -127,21 +132,3 @@ jobs:
 
       - name: Tests
         run: cargo test --release -p 'grin*' --locked
-
-  telegram-notify:
-    name: Telegram Notification
-    needs: [clippy, linux-tests, musl-tests, macos-tests, windows-tests, bsd-tests]
-    if: always() && github.event_name == 'push'
-    uses: ./.github/workflows/telegram.yaml
-    secrets: inherit
-    with:
-      title: Grin CI
-      status: ${{ contains(join(needs.*.result, ','), 'failure') && 'failed' || contains(join(needs.*.result, ','), 'cancelled') && 'cancelled' || 'success' }}
-      details: |
-        <b>Clippy:</b> ${{ needs.clippy.result }}
-        <b>Linux:</b> ${{ needs.linux-tests.result }}
-        <b>musl:</b> ${{ needs.musl-tests.result }}
-        <b>macOS:</b> ${{ needs.macos-tests.result }}
-        <b>Windows:</b> ${{ needs.windows-tests.result }}
-        <b>BSD:</b> ${{ needs.bsd-tests.result }}
-      commit_message: ${{ github.event.head_commit.message }}
