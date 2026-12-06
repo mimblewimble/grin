@@ -199,7 +199,7 @@ impl PMMRHandle<BlockHeader> {
 	}
 
 	/// Find the last header covered by the output and kernel PMMRs.
-	pub fn get_first_header_with(
+	pub fn get_last_covered_header(
 		&self,
 		output_pos: u64,
 		kernel_pos: u64,

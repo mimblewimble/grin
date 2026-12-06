@@ -182,7 +182,7 @@ impl Desegmenter {
 		// Find the last header we have all the data for
 		let res = {
 			let header_pmmr = self.header_pmmr.read();
-			header_pmmr.get_first_header_with(
+			header_pmmr.get_last_covered_header(
 				latest_output_size,
 				local_kernel_mmr_size,
 				self.latest_block_height,
