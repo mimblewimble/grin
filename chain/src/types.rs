@@ -832,13 +832,15 @@ impl SyncState {
 	pub fn clear_sync_error(&self) {
 		*self.sync_error.write() = None;
 	}
+
+	fn update_txhashset_status(&self, status: SyncStatus) {
+		self.update_if(status, |current| current != SyncStatus::Shutdown);
+	}
 }
 
 impl TxHashsetWriteStatus for SyncState {
 	fn on_complete_state_validation(&self) {
-		self.update_if(SyncStatus::TxHashsetCompleteStateValidation, |status| {
-			status != SyncStatus::Shutdown
-		});
+		self.update_txhashset_status(SyncStatus::TxHashsetCompleteStateValidation);
 	}
 
 	fn on_setup(
@@ -848,7 +850,7 @@ impl TxHashsetWriteStatus for SyncState {
 		kernel_pos: Option<u64>,
 		kernel_pos_total: Option<u64>,
 	) {
-		self.update(SyncStatus::TxHashsetSetup {
+		self.update_txhashset_status(SyncStatus::TxHashsetSetup {
 			headers,
 			headers_total,
 			kernel_pos,
@@ -857,25 +859,25 @@ impl TxHashsetWriteStatus for SyncState {
 	}
 
 	fn on_validation_kernels(&self, kernels: u64, kernels_total: u64) {
-		self.update(SyncStatus::TxHashsetKernelsValidation {
+		self.update_txhashset_status(SyncStatus::TxHashsetKernelsValidation {
 			kernels,
 			kernels_total,
 		});
 	}
 
 	fn on_validation_rproofs(&self, rproofs: u64, rproofs_total: u64) {
-		self.update(SyncStatus::TxHashsetRangeProofsValidation {
+		self.update_txhashset_status(SyncStatus::TxHashsetRangeProofsValidation {
 			rproofs,
 			rproofs_total,
 		});
 	}
 
 	fn on_save(&self) {
-		self.update(SyncStatus::TxHashsetSave);
+		self.update_txhashset_status(SyncStatus::TxHashsetSave);
 	}
 
 	fn on_done(&self) {
-		self.update(SyncStatus::TxHashsetDone);
+		self.update_txhashset_status(SyncStatus::TxHashsetDone);
 	}
 }
 
