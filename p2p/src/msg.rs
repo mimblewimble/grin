@@ -46,12 +46,13 @@ pub mod built_info {
 }
 
 /// Grin's user agent with current version
-pub fn user_agent() -> String {
-	format!(
-		"MW/Grin {}{}",
-		env!("CARGO_PKG_VERSION"),
+pub fn user_agent(short: bool) -> String {
+	let hash = if !short {
 		built_info::GIT_COMMIT_HASH_SHORT.map_or_else(|| "".to_owned(), |v| ".".to_owned() + v)
-	)
+	} else {
+		"".to_owned()
+	};
+	format!("MW/Grin {}{}", env!("CARGO_PKG_VERSION"), hash)
 }
 
 /// Magic numbers expected in the header of every message

@@ -122,7 +122,7 @@ impl Handshake {
 			total_difficulty,
 			sender_addr: self_addr,
 			receiver_addr: peer_addr,
-			user_agent: user_agent().to_string(),
+			user_agent: user_agent(true).to_string(),
 		};
 
 		// write and read the handshake response
@@ -233,7 +233,7 @@ impl Handshake {
 			capabilities: capab,
 			genesis: self.genesis,
 			total_difficulty,
-			user_agent: user_agent().to_string(),
+			user_agent: user_agent(true).to_string(),
 		};
 
 		let msg = Msg::new(Type::Shake, shake, negotiated_version)?;
