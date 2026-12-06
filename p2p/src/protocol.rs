@@ -14,7 +14,7 @@
 
 use crate::chain;
 use crate::conn::MessageHandler;
-use crate::core::core::{hash::Hashed, CompactBlock};
+use crate::core::core::{hash::Hash, hash::Hashed, CompactBlock};
 
 use crate::msg::{
 	Consumed, HeaderSegment, Headers, Message, Msg, OutputBitmapSegmentResponse,
@@ -22,29 +22,42 @@ use crate::msg::{
 	Type,
 };
 use crate::types::{AttachmentMeta, Error, NetAdapter, PeerInfo};
+use crate::util::Mutex;
 use chrono::prelude::Utc;
 use rand::{thread_rng, Rng};
 use std::fs::{self, File};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct Protocol {
 	adapter: Arc<dyn NetAdapter>,
 	peer_info: PeerInfo,
-	state_sync_requested: Arc<AtomicBool>,
+	state_sync_requested: Arc<Mutex<Option<(u64, Hash)>>>,
 }
 
 impl Protocol {
 	pub fn new(
 		adapter: Arc<dyn NetAdapter>,
 		peer_info: PeerInfo,
-		state_sync_requested: Arc<AtomicBool>,
+		state_sync_requested: Arc<Mutex<Option<(u64, Hash)>>>,
 	) -> Protocol {
 		Protocol {
 			adapter,
 			peer_info,
 			state_sync_requested,
 		}
+	}
+
+	fn claim_txhashset_request(&self, height: u64, hash: Hash) -> Result<(), Error> {
+		let mut requested = self.state_sync_requested.lock();
+		if *requested != Some((height, hash)) {
+			error!(
+				"unexpected txhashset archive from {}: requested {:?}, received ({}, {})",
+				self.peer_info.addr, *requested, height, hash
+			);
+			return Err(Error::BadMessage);
+		}
+		*requested = None;
+		Ok(())
 	}
 }
 
@@ -289,12 +302,7 @@ impl MessageHandler for Protocol {
 					);
 					return Err(Error::BadMessage);
 				}
-				if !self.state_sync_requested.load(Ordering::Relaxed) {
-					error!("handle_payload: txhashset archive received but from the wrong peer",);
-					return Err(Error::BadMessage);
-				}
-				// Update the sync state requested status
-				self.state_sync_requested.store(false, Ordering::Relaxed);
+				self.claim_txhashset_request(sm_arch.height, sm_arch.hash)?;
 
 				let start_time = Utc::now();
 				self.adapter
@@ -480,7 +488,6 @@ mod tests {
 	use crate::util::RwLock;
 	use std::io::Cursor;
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-	use std::sync::atomic::AtomicBool;
 
 	fn test_peer_info(capabilities: Capabilities) -> PeerInfo {
 		PeerInfo {
@@ -499,7 +506,7 @@ mod tests {
 		let protocol = Protocol::new(
 			Arc::new(DummyAdapter {}),
 			test_peer_info(Capabilities::default()),
-			Arc::new(AtomicBool::new(false)),
+			Arc::new(Mutex::new(None)),
 		);
 		let identifier = SegmentIdentifier {
 			height: PIHD_HEADER_SEGMENT_HEIGHT,
@@ -532,7 +539,7 @@ mod tests {
 		let protocol = Protocol::new(
 			Arc::new(DummyAdapter {}),
 			test_peer_info(Capabilities::HEADER_HIST),
-			Arc::new(AtomicBool::new(false)),
+			Arc::new(Mutex::new(None)),
 		);
 
 		let consumed = protocol
@@ -543,5 +550,28 @@ mod tests {
 			.expect("get header segment handling");
 
 		assert!(matches!(consumed, Consumed::None));
+	}
+
+	#[test]
+	fn archive_request_binding() {
+		let hash = Hash::from_vec(&[1; 32]);
+		let protocol = Protocol::new(
+			Arc::new(DummyAdapter {}),
+			test_peer_info(Capabilities::default()),
+			Arc::new(Mutex::new(Some((20, hash)))),
+		);
+		assert!(matches!(
+			protocol.claim_txhashset_request(21, hash),
+			Err(Error::BadMessage)
+		));
+		assert!(matches!(
+			protocol.claim_txhashset_request(20, Hash::from_vec(&[2; 32])),
+			Err(Error::BadMessage)
+		));
+		assert!(protocol.claim_txhashset_request(20, hash).is_ok());
+		assert!(matches!(
+			protocol.claim_txhashset_request(20, hash),
+			Err(Error::BadMessage)
+		));
 	}
 }

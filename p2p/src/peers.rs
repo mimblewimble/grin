@@ -163,6 +163,16 @@ impl Peers {
 		self.iter().connected().by_addr(addr)
 	}
 
+	/// Checks whether the connection closed or was replaced
+	pub fn is_peer_disconnected(&self, peer: &Arc<Peer>) -> bool {
+		!peer.is_connected()
+			|| self.peers.try_read().is_some_and(|peers| {
+				!peers
+					.get(&peer.info.addr)
+					.is_some_and(|connected| Arc::ptr_eq(connected, peer))
+			})
+	}
+
 	pub fn is_banned(&self, peer_addr: PeerAddr) -> bool {
 		if let Ok((peer, _)) = self.store.get_peer(peer_addr) {
 			return peer.flags == State::Banned;
@@ -300,6 +310,12 @@ impl Peers {
 						break;
 					}
 				};
+				if peers
+					.get(&p.info.addr)
+					.is_none_or(|peer| !Arc::ptr_eq(peer, &p))
+				{
+					continue;
+				}
 				// Mark peer as defunct after ping failure.
 				let _ = self.update_state(p.info.addr, State::Defunct);
 				p.stop("ping error");
@@ -391,13 +407,12 @@ impl Peers {
 		// build a list of peers to be cleaned up
 		{
 			for peer in self.iter() {
-				let peer: &Peer = peer.as_ref();
 				if peer.is_banned() {
 					debug!("clean_peers {:?}, peer banned", peer.info.addr);
-					rm.push((peer.info.addr, "peer banned"));
+					rm.push((peer, "peer banned"));
 				} else if !peer.is_connected() {
 					debug!("clean_peers {:?}, not connected", peer.info.addr);
-					rm.push((peer.info.addr, "peer disconnected"));
+					rm.push((peer, "peer disconnected"));
 				} else if peer.is_abusive() {
 					let received = peer.tracker().received_bytes.read().count_per_min();
 					let sent = peer.tracker().sent_bytes.read().count_per_min();
@@ -406,7 +421,7 @@ impl Peers {
 						peer.info.addr, sent, received,
 					);
 					let _ = self.ban_peer(peer.info.addr, ReasonForBan::None);
-					rm.push((peer.info.addr, "abusive peer"));
+					rm.push((peer, "abusive peer"));
 				} else {
 					let (stuck, diff) = peer.is_stuck();
 					match self.adapter.total_difficulty() {
@@ -414,7 +429,7 @@ impl Peers {
 							if stuck && diff < total_difficulty {
 								debug!("clean_peers {:?}, stuck peer", peer.info.addr);
 								let _ = self.update_state(peer.info.addr, State::Defunct);
-								rm.push((peer.info.addr, "stuck peer"));
+								rm.push((peer, "stuck peer"));
 							}
 						}
 						Err(e) => error!("failed to get total difficulty: {:?}", e),
@@ -431,17 +446,16 @@ impl Peers {
 		// Also choose outbound peers with lowest total difficulty to drop.
 		let excess_outgoing_count = outbound_peers().count().saturating_sub(max_outbound_count);
 		if excess_outgoing_count > 0 {
-			let mut peer_infos: Vec<_> = outbound_peers()
-				.map(|peer| peer.info.clone())
-				.filter(|peer| !preferred_peers.matches_addr(&peer.addr))
+			let mut peers: Vec<_> = outbound_peers()
+				.filter(|peer| !preferred_peers.matches_addr(&peer.info.addr))
 				.collect();
-			peer_infos.sort_unstable_by_key(|peer| peer.total_difficulty());
-			let mut addrs = peer_infos
-				.into_iter()
-				.map(|peer| (peer.addr, "excess outbound peer"))
-				.take(excess_outgoing_count)
-				.collect();
-			rm.append(&mut addrs);
+			peers.sort_unstable_by_key(|peer| peer.info.total_difficulty());
+			rm.extend(
+				peers
+					.into_iter()
+					.take(excess_outgoing_count)
+					.map(|peer| (peer, "excess outbound peer")),
+			);
 		}
 
 		// closure to build an iterator of our inbound peers
@@ -450,12 +464,12 @@ impl Peers {
 		// check here to make sure we don't have too many incoming connections
 		let excess_incoming_count = inbound_peers().count().saturating_sub(max_inbound_count);
 		if excess_incoming_count > 0 {
-			let mut addrs: Vec<_> = inbound_peers()
-				.filter(|peer| !preferred_peers.matches_addr(&peer.info.addr))
-				.take(excess_incoming_count)
-				.map(|peer| (peer.info.addr, "excess inbound peer"))
-				.collect();
-			rm.append(&mut addrs);
+			rm.extend(
+				inbound_peers()
+					.filter(|peer| !preferred_peers.matches_addr(&peer.info.addr))
+					.take(excess_incoming_count)
+					.map(|peer| (peer, "excess inbound peer")),
+			);
 		}
 
 		// now clean up peer map based on the list to remove
@@ -467,9 +481,15 @@ impl Peers {
 					return;
 				}
 			};
-			for (addr, reason) in rm {
-				let _ = peers.get(&addr).map(|peer| peer.stop(reason));
-				peers.remove(&addr);
+			for (peer, reason) in rm {
+				let addr = peer.info.addr;
+				if peers
+					.get(&addr)
+					.is_some_and(|current| Arc::ptr_eq(current, &peer))
+				{
+					peer.stop(reason);
+					peers.remove(&addr);
+				}
 			}
 		}
 	}

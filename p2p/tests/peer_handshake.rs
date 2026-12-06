@@ -140,12 +140,17 @@ fn peer_handshake() {
 		thread::sleep(time::Duration::from_secs(1));
 
 		assert!(server2.peers.iter().connected().count() > 0);
+		let inbound = server.peers.get_connected_peer(allow_addr).unwrap();
 
 		server2
 			.peers
 			.disconnect_peer(PeerAddr(addr), "Inbound test finished")
 			.unwrap();
-		thread::sleep(time::Duration::from_secs(1));
+		let deadline = time::Instant::now() + time::Duration::from_secs(5);
+		while inbound.is_connected() && time::Instant::now() < deadline {
+			thread::sleep(time::Duration::from_millis(10));
+		}
+		assert!(!inbound.is_connected());
 
 		// Outbound connection test.
 		let peer = server.connect(PeerAddr(addr2)).unwrap();
