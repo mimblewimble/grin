@@ -143,7 +143,8 @@ fn update_status(status: &mut ServiceStatus, state: OnionServiceState, problem: 
 		DegradedReachable => ServiceStatus::Degraded,
 		Recovering => ServiceStatus::Recovering,
 		Bootstrapping => ServiceStatus::Publishing,
-		Broken | DegradedUnreachable => ServiceStatus::Errored(Error::Generic(
+		DegradedUnreachable => ServiceStatus::DegradedUnreachable,
+		Broken => ServiceStatus::Errored(Error::Generic(
 			problem
 				.map(str::to_owned)
 				.unwrap_or_else(|| format!("Onion service is {:?}", state)),
@@ -185,7 +186,9 @@ mod tests {
 		assert!(matches!(status, ServiceStatus::Publishing));
 		update_status(&mut status, Recovering, None);
 		assert!(matches!(status, ServiceStatus::Recovering));
-		update_status(&mut status, DegradedUnreachable, Some("upload failed"));
+		update_status(&mut status, DegradedUnreachable, None);
+		assert!(matches!(status, ServiceStatus::DegradedUnreachable));
+		update_status(&mut status, Broken, Some("upload failed"));
 		assert!(
 			matches!(status, ServiceStatus::Errored(Error::Generic(ref e)) if e == "upload failed")
 		);
