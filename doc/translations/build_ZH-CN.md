@@ -13,7 +13,7 @@
 
 ## 要求
 
-* rust 1.34+ (使用 [rustup]((https://www.rustup.rs/))- i.e. `curl https://sh.rustup.rs -sSf | sh; source $HOME/.cargo/env`)
+* rust 1.34+ (使用 [rustup](https://www.rustup.rs/)- i.e. `curl https://sh.rustup.rs -sSf | sh; source $HOME/.cargo/env`)
 * 如果已经安装过了 rust，只需要运行 `rustup update` 升级版本
 * clang
 * ncurses 和 libs (ncurses, ncursesw5)
