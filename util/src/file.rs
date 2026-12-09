@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use filp::PRIVATE;
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -83,7 +84,15 @@ pub fn get_first_line(file_path: Option<String>) -> Option<String> {
 
 /// Set owner permission for provided file or directory
 pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
-	let mut permissions = filp::Permissions::from_path(path.to_path_buf())?;
-	permissions.set_mode(0o700)?;
+	#[cfg(windows)]
+	{
+		let mut permissions = filp::Permissions::from_path(path.to_path_buf());
+		permissions.set_mode(PRIVATE)?;
+	}
+	#[cfg(unix)]
+	{
+		let mut permissions = filp::Permissions::from_path(path.to_path_buf())?;
+		permissions.set_mode(PRIVATE)?;
+	}
 	Ok(())
 }
