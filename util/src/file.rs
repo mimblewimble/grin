@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use filp::PRIVATE;
+use filp::{OWNER_READ, OWNER_WRITE};
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -87,12 +87,12 @@ pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 	#[cfg(windows)]
 	{
 		let mut permissions = filp::Permissions::from_path(path.to_path_buf());
-		permissions.set_mode(PRIVATE)?;
+		permissions.set_mode(OWNER_READ | OWNER_WRITE)?;
 	}
 	#[cfg(unix)]
 	{
 		let mut permissions = filp::Permissions::from_path(path.to_path_buf())?;
-		permissions.set_mode(PRIVATE)?;
+		permissions.set_mode(OWNER_READ | OWNER_WRITE)?;
 	}
 	Ok(())
 }
