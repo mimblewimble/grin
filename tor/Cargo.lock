@@ -1419,12 +1419,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "filp"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6dc29394278cf161f8ae4ef851282b1c06a2cfb8ffdaa6eb62c15eca2902ed9"
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1781,7 +1775,6 @@ dependencies = [
  "anyhow",
  "backtrace",
  "base64 0.12.3",
- "filp",
  "grin_secp256k1zkp",
  "lazy_static",
  "log",
