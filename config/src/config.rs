@@ -128,7 +128,7 @@ pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	Ok(())
 }
 
-/// Check that the api secret file exists and is valid setting owner permissions (700).
+/// Check that the api secret file exists and is valid setting owner permissions (600).
 fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	if !api_secret_path.exists() {
 		init_api_secret(api_secret_path)?;
