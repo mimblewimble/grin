@@ -101,11 +101,15 @@ pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 					Ok(output) => {
 						if !output.status.success() {
 							let stderr = String::from_utf8_lossy(&output.stderr);
-							error!("icacls failed for {}: {}", path, stderr.trim());
+							error!("icacls failed for {}: {}", path.display(), stderr.trim());
 						}
 					}
 					Err(e) => {
-						error!("Failed to set owner permissions for {}: {}", path, e);
+						error!(
+							"Failed to set owner permissions for {}: {}",
+							path.display(),
+							e
+						);
 					}
 				}
 			}
