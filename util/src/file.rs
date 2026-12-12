@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -78,4 +79,51 @@ pub fn get_first_line(file_path: Option<String>) -> Option<String> {
 		}
 		Err(_) => None,
 	})
+}
+
+/// Set owner permission for provided file or directory
+pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
+	#[cfg(windows)]
+	{
+		let current_user = || -> io::Result<String> {
+			let output = std::process::Command::new("whoami").output()?;
+			Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+		};
+		match current_user() {
+			Ok(u) => {
+				let output = std::process::Command::new("icacls")
+					.arg(path)
+					.arg("/grant:r")
+					.arg(format!("{}:f", u))
+					.arg("/inheritance:r")
+					.output();
+				match output {
+					Ok(output) => {
+						if !output.status.success() {
+							let stderr = String::from_utf8_lossy(&output.stderr);
+							error!("icacls failed for {}: {}", path.display(), stderr.trim());
+						}
+					}
+					Err(e) => {
+						error!(
+							"Failed to set owner permissions for {}: {}",
+							path.display(),
+							e
+						);
+					}
+				}
+			}
+			Err(e) => {
+				error!("Can not get current user: {}", e);
+			}
+		}
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+
+		let mode = if path.is_dir() { 0o700 } else { 0o600 };
+		fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+	}
+	Ok(())
 }

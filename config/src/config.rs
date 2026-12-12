@@ -14,6 +14,8 @@
 
 //! Configuration file management
 
+use grin_util::file::set_owner_permissions;
+use p2p::types::{TESTNET_PEER_PORT, USERNET_PEER_PORT};
 use rand::distributions::{Alphanumeric, Distribution};
 use rand::thread_rng;
 use std::env;
@@ -21,8 +23,6 @@ use std::fs::{self, File};
 use std::io::prelude::*;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-
-use p2p::types::{TESTNET_PEER_PORT, USERNET_PEER_PORT};
 
 use crate::comments::insert_comments;
 use crate::core::global;
@@ -128,13 +128,15 @@ pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	Ok(())
 }
 
-/// Check that the api secret file exists and is valid
+/// Check that the api secret file exists and is valid setting owner permissions (600).
 fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	if !api_secret_path.exists() {
-		init_api_secret(api_secret_path)
+		init_api_secret(api_secret_path)?;
 	} else {
-		check_api_secret(api_secret_path)
+		check_api_secret(api_secret_path)?;
 	}
+	set_owner_permissions(api_secret_path)?;
+	Ok(())
 }
 
 fn resolve_api_secret_path(path: &str, grin_path: &Path) -> PathBuf {
