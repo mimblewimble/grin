@@ -43,3 +43,57 @@ fn write_files(dir_name: String, root: &Path) -> io::Result<()> {
 	file.write_all(b"Lorem ipsum dolor sit amet, consectetur adipiscing elit")?;
 	Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn owner_permissions() -> io::Result<()> {
+	use windows_permissions::{
+		constants::{AccessRights, AceFlags, SeObjectType::SE_FILE_OBJECT, SecurityInformation},
+		utilities::current_process_sid,
+		wrappers::{
+			ConvertStringSecurityDescriptorToSecurityDescriptor as parse_descriptor,
+			GetNamedSecurityInfo, SetNamedSecurityInfo,
+		},
+	};
+
+	let dir = std::env::temp_dir().join(format!("grin-acl-{}", std::process::id()));
+	fs::create_dir(&dir)?;
+	let secret = dir.join("secret");
+	file::create_private_file(&secret)?.write_all(b"test")?;
+	assert!(file::create_private_file(&secret).is_err());
+	assert_eq!(fs::read(&secret)?, b"test");
+
+	let user = current_process_sid()?;
+	let info = SecurityInformation::Dacl;
+	let initial = GetNamedSecurityInfo(&secret, SE_FILE_OBJECT, info)?;
+	let initial_acl = initial.dacl().unwrap();
+	assert_eq!(initial_acl.len(), 1);
+	assert_eq!(initial_acl.get_ace(0).unwrap().sid(), Some(&*user));
+
+	let owner_access = format!("(A;;FRFW;;;{user})");
+	// WD = Everyone
+	let everyone_read = "(A;;FR;;;WD)";
+	let shared = parse_descriptor(&format!("D:{owner_access}{everyone_read}"))?;
+	let acl = shared.dacl().unwrap();
+	SetNamedSecurityInfo(&secret, SE_FILE_OBJECT, info, None, None, Some(acl), None)?;
+
+	file::set_owner_permissions(&dir)?;
+
+	let subdir = dir.join("subdir");
+	fs::create_dir(&subdir)?;
+	let child = subdir.join("new");
+	File::create(&child)?;
+	for (path, inherited) in [(&secret, false), (&child, true)] {
+		let sd = GetNamedSecurityInfo(path, SE_FILE_OBJECT, info)?;
+		let acl = sd.dacl().unwrap();
+		assert_eq!(acl.len(), 1);
+		let ace = acl.get_ace(0).unwrap();
+		assert_eq!(ace.sid(), Some(&*user));
+		assert_eq!(
+			ace.mask(),
+			AccessRights::FileGenericRead | AccessRights::FileGenericWrite
+		);
+		assert_eq!(ace.flags().contains(AceFlags::Inherited), inherited);
+	}
+	fs::remove_dir_all(dir)
+}

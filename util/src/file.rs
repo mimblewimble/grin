@@ -17,6 +17,17 @@ use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+#[cfg(windows)]
+use windows_permissions::{
+	constants::{AccessRights, SeObjectType::SE_FILE_OBJECT, SecurityInformation},
+	utilities::current_process_sid,
+	wrappers::{
+		ConvertStringSecurityDescriptorToSecurityDescriptor as parse_descriptor,
+		SetNamedSecurityInfo, SetSecurityInfo,
+	},
+	LocalBox, SecurityDescriptor, Sid,
+};
+
 /// Delete a directory or file
 pub fn delete(path_buf: PathBuf) -> io::Result<()> {
 	if path_buf.is_dir() {
@@ -81,71 +92,80 @@ pub fn get_first_line(file_path: Option<String>) -> Option<String> {
 	})
 }
 
-/// Set owner permission for provided file or directory
+#[cfg(windows)]
+fn file_permissions(user: &Sid) -> io::Result<LocalBox<SecurityDescriptor>> {
+	// D = DACL, A = allow, FR = read, FW = write
+	parse_descriptor(&format!("D:(A;;FRFW;;;{user})"))
+}
+
+/// Create a new file and restrict access before writing
+#[cfg(windows)]
+pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
+	use std::os::windows::fs::OpenOptionsExt;
+
+	let user = current_process_sid()?;
+	let sd = file_permissions(&user)?;
+	let info = SecurityInformation::Dacl | SecurityInformation::ProtectedDacl;
+	let acl = sd.dacl().ok_or_else(|| io::Error::other("Missing DACL"))?;
+	let access = AccessRights::GenericWrite | AccessRights::WriteDac;
+	// Keep the file exclusive until its permissions are set
+	let mut file = fs::File::options()
+		.write(true)
+		.create_new(true)
+		.access_mode(access.bits())
+		.share_mode(0)
+		.open(path)?;
+	SetSecurityInfo(&mut file, SE_FILE_OBJECT, info, None, None, Some(acl), None)?;
+	Ok(file)
+}
+
+/// Set owner permissions (recursive on Windows)
 pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 	#[cfg(windows)]
 	{
-		let output = std::process::Command::new("whoami").output()?;
-		let current_user = String::from_utf8_lossy(&output.stdout).trim().to_string();
-		let output = std::process::Command::new("icacls")
-			.arg(path)
-			.arg("/grant:r")
-			.arg(format!("{}:f", current_user))
-			.arg("/inheritance:r")
-			.arg("/t")
-			.output()?;
-		if !output.status.success() {
-			let stderr = String::from_utf8_lossy(&output.stderr);
-			return Err(io::Error::new(io::ErrorKind::Other, stderr));
+		let user = current_process_sid()?;
+		let info = SecurityInformation::Dacl | SecurityInformation::ProtectedDacl;
+		let file = file_permissions(&user)?;
+		// CI = subfolders, OI = files, IO = inherit only, FA = full access
+		let folders = format!("(A;CI;FA;;;{user})");
+		let files = format!("(A;OIIO;FRFW;;;{user})");
+		let dir = parse_descriptor(&format!("D:{folders}{files}"))?;
+
+		for entry in WalkDir::new(path).follow_root_links(false) {
+			let entry = entry?;
+			let kind = entry.file_type();
+			if kind.is_symlink() {
+				if entry.depth() == 0 {
+					return Err(io::Error::other("Cannot set permissions on a symlink"));
+				}
+				continue;
+			}
+			let sd = if kind.is_dir() { &dir } else { &file };
+			let acl = sd.dacl().ok_or_else(|| io::Error::other("Missing DACL"))?;
+			let path = entry.path();
+			SetNamedSecurityInfo(path, SE_FILE_OBJECT, info, None, None, Some(acl), None)?;
 		}
 	}
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt;
 
+		if has_owner_permissions(path)? {
+			return Ok(());
+		}
 		let mode = if path.is_dir() { 0o700 } else { 0o600 };
 		fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
 	}
 	Ok(())
 }
 
-/// Check if current file or directory has owner permissions.
-pub fn has_owner_permissions(path: &Path) -> Result<bool, io::Error> {
-	#[cfg(windows)]
-	{
-		let output = std::process::Command::new("whoami").output()?;
-		let current_user = String::from_utf8_lossy(&output.stdout).trim().to_string();
-		let output = std::process::Command::new("icacls")
-			.arg(path)
-			.arg("/t")
-			.output()?;
-		return match output.status.success() {
-			true => {
-				let mut has_user = false;
-				for line in String::from_utf8_lossy(&output.stdout)
-					.lines()
-					.map(|l| l.replace(path.to_str().unwrap_or(""), ""))
-					.filter(|l| !l.trim().is_empty())
-				{
-					if line.contains(current_user.as_str()) {
-						has_user = true;
-					}
-				}
-				Ok(has_user)
-			}
-			false => {
-				let stderr = String::from_utf8_lossy(&output.stderr);
-				Err(io::Error::new(io::ErrorKind::Other, stderr))
-			}
-		};
-	}
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
+/// Check owner permissions on Unix
+#[cfg(unix)]
+pub fn has_owner_permissions(path: &Path) -> io::Result<bool> {
+	use std::os::unix::fs::PermissionsExt;
 
-		let metadata = fs::metadata(path)?;
-		let mode = metadata.permissions().mode();
-		let mode_format = format!("{:o}", mode);
-		Ok(mode_format == "100700" || mode_format == "100600")
-	}
+	let metadata = fs::metadata(path)?;
+	let mode = metadata.permissions().mode();
+	let mode_format = format!("{:o}", mode);
+	Ok(mode_format == "100700" || mode_format == "100600")
 }

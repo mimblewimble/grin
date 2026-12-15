@@ -14,8 +14,6 @@
 
 //! Configuration file management
 
-use grin_util::file::{has_owner_permissions, set_owner_permissions};
-use log::error;
 use p2p::types::{TESTNET_PEER_PORT, USERNET_PEER_PORT};
 use rand::distributions::{Alphanumeric, Distribution};
 use rand::thread_rng;
@@ -30,6 +28,7 @@ use crate::core::global;
 use crate::p2p;
 use crate::servers::ServerConfig;
 use crate::types::{ConfigError, ConfigMembers, GlobalConfig};
+use crate::util::file;
 use crate::util::logger::LoggingConfig;
 
 /// The default file name to use when trying to derive
@@ -105,9 +104,12 @@ pub fn initial_chain_type(
 	Ok(cli_chain_type)
 }
 
-/// Create file with api secret
-pub fn init_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
-	let mut api_secret_file = File::create(api_secret_path)?;
+/// Create a new API secret file, failing if it already exists
+pub fn init_api_secret(api_secret_path: &Path) -> Result<(), ConfigError> {
+	#[cfg(windows)]
+	let mut api_secret_file = file::create_private_file(api_secret_path)?;
+	#[cfg(not(windows))]
+	let mut api_secret_file = File::create_new(api_secret_path)?;
 	let api_secret: String = Alphanumeric
 		.sample_iter(&mut thread_rng())
 		.take(20)
@@ -129,39 +131,17 @@ pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	Ok(())
 }
 
-/// Check that the api secret file exists and is valid setting owner permissions (600).
+/// Check the API secret and its permissions
 fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	if !api_secret_path.exists() {
 		init_api_secret(api_secret_path)?;
 	} else {
 		check_api_secret(api_secret_path)?;
 	}
-	match has_owner_permissions(api_secret_path) {
-		Ok(is_owner_perms) => {
-			if !is_owner_perms {
-				match set_owner_permissions(api_secret_path) {
-					Ok(_) => {}
-					Err(e) => {
-						let msg = format!(
-							"Can not set owner permissions for {}: {}",
-							api_secret_path.display(),
-							e
-						);
-						error!("{}", msg);
-						println!("{}", msg);
-					}
-				}
-			}
-		}
-		Err(e) => {
-			let msg = format!(
-				"Can not get owner permissions for {}: {}",
-				api_secret_path.display(),
-				e
-			);
-			error!("{}", msg);
-			println!("{}", msg);
-		}
+
+	if let Err(e) = file::set_owner_permissions(api_secret_path) {
+		let path = api_secret_path.display();
+		eprintln!("Cannot ensure owner permissions for {path}: {e}");
 	}
 	Ok(())
 }
@@ -556,8 +536,11 @@ fn check_test_secrets(
 	assert!(api_secret_exists);
 	assert!(foreign_api_secret_exists);
 
-	assert!(has_owner_permissions(api_secret_path).unwrap());
-	assert!(has_owner_permissions(foreign_api_secret_path).unwrap());
+	#[cfg(unix)]
+	{
+		assert!(file::has_owner_permissions(api_secret_path).unwrap());
+		assert!(file::has_owner_permissions(foreign_api_secret_path).unwrap());
+	}
 }
 
 #[test]
