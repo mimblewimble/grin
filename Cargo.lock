@@ -1187,6 +1187,7 @@ dependencies = [
  "grin_p2p",
  "grin_servers",
  "grin_util",
+ "log",
  "pretty_assertions",
  "rand 0.6.5",
  "serde",

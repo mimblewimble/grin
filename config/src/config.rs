@@ -15,6 +15,7 @@
 //! Configuration file management
 
 use grin_util::file::set_owner_permissions;
+use log::error;
 use p2p::types::{TESTNET_PEER_PORT, USERNET_PEER_PORT};
 use rand::distributions::{Alphanumeric, Distribution};
 use rand::thread_rng;
@@ -135,8 +136,19 @@ fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	} else {
 		check_api_secret(api_secret_path)?;
 	}
-	set_owner_permissions(api_secret_path)?;
-	Ok(())
+	match set_owner_permissions(api_secret_path) {
+		Ok(_) => Ok(()),
+		Err(e) => {
+			let msg = format!(
+				"Can not set owner permissions for {}: {}",
+				api_secret_path.display(),
+				e
+			);
+			error!("{}", msg);
+			println!("{}", msg);
+			Ok(())
+		}
+	}
 }
 
 fn resolve_api_secret_path(path: &str, grin_path: &Path) -> PathBuf {
