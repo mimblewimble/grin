@@ -85,38 +85,18 @@ pub fn get_first_line(file_path: Option<String>) -> Option<String> {
 pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 	#[cfg(windows)]
 	{
-		let current_user = || -> io::Result<String> {
-			let output = std::process::Command::new("whoami").output()?;
-			Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-		};
-		match current_user() {
-			Ok(u) => {
-				let output = std::process::Command::new("icacls")
-					.arg(path)
-					.arg("/grant:r")
-					.arg(format!("{}:f", u))
-					.arg("/inheritance:r")
-					.arg("/t")
-					.output();
-				match output {
-					Ok(output) => {
-						if !output.status.success() {
-							let stderr = String::from_utf8_lossy(&output.stderr);
-							error!("icacls failed for {}: {}", path.display(), stderr.trim());
-						}
-					}
-					Err(e) => {
-						error!(
-							"Failed to set owner permissions for {}: {}",
-							path.display(),
-							e
-						);
-					}
-				}
-			}
-			Err(e) => {
-				error!("Can not get current user: {}", e);
-			}
+		let output = std::process::Command::new("whoami").output()?;
+		let current_user = String::from_utf8_lossy(&output.stdout).trim().to_string();
+		let output = std::process::Command::new("icacls")
+			.arg(path)
+			.arg("/grant:r")
+			.arg(format!("{}:f", current_user))
+			.arg("/inheritance:r")
+			.arg("/t")
+			.output()?;
+		if !output.status.success() {
+			let stderr = String::from_utf8_lossy(&output.stderr);
+			return Err(io::Error::new(io::ErrorKind::Other, stderr));
 		}
 	}
 	#[cfg(unix)]
