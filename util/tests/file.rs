@@ -63,6 +63,16 @@ fn owner_permissions() -> io::Result<()> {
 	assert!(file::create_private_file(&secret).is_err());
 	assert_eq!(fs::read(&secret)?, b"test");
 
+	let secret_link = dir.join("secret.link");
+	match std::os::windows::fs::symlink_file(&secret, &secret_link) {
+		Ok(()) => {
+			assert!(file::set_owner_permissions(&secret_link).is_err());
+			fs::remove_file(secret_link)?;
+		}
+		Err(e) if e.raw_os_error() == Some(1314) => eprintln!("Symlink privilege missing"),
+		Err(e) => return Err(e),
+	}
+
 	let user = current_process_sid()?;
 	let info = SecurityInformation::Dacl;
 	let initial = GetNamedSecurityInfo(&secret, SE_FILE_OBJECT, info)?;

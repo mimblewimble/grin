@@ -106,7 +106,12 @@ pub fn initial_chain_type(
 
 /// Create a new API secret file, failing if it already exists
 pub fn init_api_secret(api_secret_path: &Path) -> Result<(), ConfigError> {
-	let mut api_secret_file = file::create_private_file(api_secret_path)?;
+	let mut api_secret_file = file::create_private_file(api_secret_path).map_err(|e| {
+		ConfigError::FileIOError(
+			api_secret_path.display().to_string(),
+			format!("Cannot create API secret ({e})"),
+		)
+	})?;
 	let api_secret: String = Alphanumeric
 		.sample_iter(&mut thread_rng())
 		.take(20)
