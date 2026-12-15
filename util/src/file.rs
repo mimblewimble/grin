@@ -136,10 +136,11 @@ pub fn has_owner_permissions(path: &Path) -> Result<bool, io::Error> {
 	}
 	#[cfg(unix)]
 	{
-		use std::os::unix::fs::MetadataExt;
+		use std::os::unix::fs::PermissionsExt;
 
-		let meta = fs::metadata(path)?;
-		let mode = meta.mode();
-		Ok(mode == 0o0777 || mode == 0o600)
+		let metadata = fs::metadata(path)?;
+		let mode = metadata.permissions().mode();
+		let mode_format = format!("{:o}", mode);
+		Ok(mode_format.ends_with("700") || mode_format.ends_with("600"))
 	}
 }

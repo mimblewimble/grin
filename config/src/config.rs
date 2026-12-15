@@ -593,8 +593,6 @@ fn test_api_secret_paths() {
 	let api_secret_exists = api_secret_path.exists();
 	let foreign_api_secret_exists = foreign_api_secret_path.exists();
 
-	fs::remove_dir_all(&test_dir).unwrap();
-
 	check_test_secrets(
 		server_config.unwrap(),
 		&api_secret_path,
@@ -602,6 +600,8 @@ fn test_api_secret_paths() {
 		api_secret_exists,
 		foreign_api_secret_exists,
 	);
+
+	fs::remove_dir_all(&test_dir).unwrap();
 }
 
 #[test]
@@ -614,8 +614,6 @@ fn test_api_secret_paths_config_file() {
 	let api_secret_exists = api_secret_path.exists();
 	let foreign_api_secret_exists = foreign_api_secret_path.exists();
 
-	fs::remove_dir_all(&test_dir).unwrap();
-
 	check_test_secrets(
 		server_config.unwrap(),
 		&api_secret_path,
@@ -623,4 +621,6 @@ fn test_api_secret_paths_config_file() {
 		api_secret_exists,
 		foreign_api_secret_exists,
 	);
+
+	fs::remove_dir_all(&test_dir).unwrap();
 }
