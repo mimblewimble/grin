@@ -119,20 +119,25 @@ pub fn has_owner_permissions(path: &Path) -> Result<bool, io::Error> {
 			.arg(path)
 			.arg("/t")
 			.output()?;
-		match output.status.success() {
+		return match output.status.success() {
 			true => {
-				for line in String::from_utf8_lossy(&output.stdout).lines() {
-					if !line.contains(current_user.as_str()) {
-						return Ok(false);
+				let mut has_user = false;
+				for line in String::from_utf8_lossy(&output.stdout)
+					.lines()
+					.map(|l| l.replace(path.to_str().unwrap_or(""), ""))
+					.filter(|l| !l.trim().is_empty())
+				{
+					if line.contains(current_user.as_str()) {
+						has_user = true;
 					}
 				}
+				Ok(has_user)
 			}
 			false => {
 				let stderr = String::from_utf8_lossy(&output.stderr);
-				return Err(io::Error::new(io::ErrorKind::Other, stderr));
+				Err(io::Error::new(io::ErrorKind::Other, stderr))
 			}
-		}
-		Ok(true)
+		};
 	}
 	#[cfg(unix)]
 	{
@@ -141,6 +146,6 @@ pub fn has_owner_permissions(path: &Path) -> Result<bool, io::Error> {
 		let metadata = fs::metadata(path)?;
 		let mode = metadata.permissions().mode();
 		let mode_format = format!("{:o}", mode);
-		Ok(mode_format.ends_with("700") || mode_format.ends_with("600"))
+		Ok(mode_format == "100700" || mode_format == "100600")
 	}
 }
