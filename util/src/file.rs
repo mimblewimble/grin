@@ -108,3 +108,38 @@ pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 	}
 	Ok(())
 }
+
+/// Check if current file or directory has owner permissions.
+pub fn has_owner_permissions(path: &Path) -> Result<bool, io::Error> {
+	#[cfg(windows)]
+	{
+		let output = std::process::Command::new("whoami").output()?;
+		let current_user = String::from_utf8_lossy(&output.stdout).trim().to_string();
+		let output = std::process::Command::new("icacls")
+			.arg(path)
+			.arg("/t")
+			.output()?;
+		match output.status.success() {
+			true => {
+				for line in String::from_utf8_lossy(&output.stdout).lines() {
+					if !line.contains(current_user.as_str()) {
+						return Ok(false);
+					}
+				}
+			}
+			false => {
+				let stderr = String::from_utf8_lossy(&output.stderr);
+				return Err(io::Error::new(io::ErrorKind::Other, stderr));
+			}
+		}
+		Ok(true)
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::MetadataExt;
+
+		let meta = fs::metadata(path)?;
+		let mode = meta.mode();
+		Ok(mode == 0o0777 || mode == 0o600)
+	}
+}

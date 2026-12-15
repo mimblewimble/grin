@@ -14,7 +14,7 @@
 
 //! Configuration file management
 
-use grin_util::file::set_owner_permissions;
+use grin_util::file::{has_owner_permissions, set_owner_permissions};
 use log::error;
 use p2p::types::{TESTNET_PEER_PORT, USERNET_PEER_PORT};
 use rand::distributions::{Alphanumeric, Distribution};
@@ -136,19 +136,34 @@ fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	} else {
 		check_api_secret(api_secret_path)?;
 	}
-	match set_owner_permissions(api_secret_path) {
-		Ok(_) => Ok(()),
+	match has_owner_permissions(api_secret_path) {
+		Ok(is_owner_perms) => {
+			if !is_owner_perms {
+				match set_owner_permissions(api_secret_path) {
+					Ok(_) => {}
+					Err(e) => {
+						let msg = format!(
+							"Can not set owner permissions for {}: {}",
+							api_secret_path.display(),
+							e
+						);
+						error!("{}", msg);
+						println!("{}", msg);
+					}
+				}
+			}
+		}
 		Err(e) => {
 			let msg = format!(
-				"Can not set owner permissions for {}: {}",
+				"Can not get owner permissions for {}: {}",
 				api_secret_path.display(),
 				e
 			);
 			error!("{}", msg);
 			println!("{}", msg);
-			Ok(())
 		}
 	}
+	Ok(())
 }
 
 fn resolve_api_secret_path(path: &str, grin_path: &Path) -> PathBuf {
@@ -540,6 +555,9 @@ fn check_test_secrets(
 	);
 	assert!(api_secret_exists);
 	assert!(foreign_api_secret_exists);
+
+	assert!(has_owner_permissions(api_secret_path).unwrap());
+	assert!(has_owner_permissions(foreign_api_secret_path).unwrap());
 }
 
 #[test]
