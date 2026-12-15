@@ -98,6 +98,18 @@ fn file_permissions(user: &Sid) -> io::Result<LocalBox<SecurityDescriptor>> {
 	parse_descriptor(&format!("D:(A;;FRFW;;;{user})"))
 }
 
+/// Create a new file with owner permissions
+#[cfg(not(windows))]
+pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
+	#[cfg(unix)]
+	use std::os::unix::fs::OpenOptionsExt;
+
+	let mut options = fs::File::options();
+	#[cfg(unix)]
+	options.mode(0o600);
+	options.write(true).create_new(true).open(path)
+}
+
 /// Create a new file and restrict access before writing
 #[cfg(windows)]
 pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
@@ -165,7 +177,10 @@ pub fn has_owner_permissions(path: &Path) -> io::Result<bool> {
 	use std::os::unix::fs::PermissionsExt;
 
 	let metadata = fs::metadata(path)?;
-	let mode = metadata.permissions().mode();
-	let mode_format = format!("{:o}", mode);
-	Ok(mode_format == "100700" || mode_format == "100600")
+	let mode = metadata.permissions().mode() & 0o7777;
+	Ok(if metadata.is_dir() {
+		mode == 0o700
+	} else {
+		matches!(mode, 0o400 | 0o600)
+	})
 }

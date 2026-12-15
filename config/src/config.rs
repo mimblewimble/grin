@@ -106,10 +106,7 @@ pub fn initial_chain_type(
 
 /// Create a new API secret file, failing if it already exists
 pub fn init_api_secret(api_secret_path: &Path) -> Result<(), ConfigError> {
-	#[cfg(windows)]
 	let mut api_secret_file = file::create_private_file(api_secret_path)?;
-	#[cfg(not(windows))]
-	let mut api_secret_file = File::create_new(api_secret_path)?;
 	let api_secret: String = Alphanumeric
 		.sample_iter(&mut thread_rng())
 		.take(20)
@@ -134,10 +131,9 @@ pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 /// Check the API secret and its permissions
 fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	if !api_secret_path.exists() {
-		init_api_secret(api_secret_path)?;
-	} else {
-		check_api_secret(api_secret_path)?;
+		return init_api_secret(api_secret_path);
 	}
+	check_api_secret(api_secret_path)?;
 
 	if let Err(e) = file::set_owner_permissions(api_secret_path) {
 		let path = api_secret_path.display();
@@ -498,6 +494,32 @@ fn temp_config_dir(name: &str) -> PathBuf {
 	));
 	fs::create_dir_all(&test_dir).unwrap();
 	test_dir
+}
+
+#[cfg(unix)]
+#[test]
+fn test_secret_permissions() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let dir = temp_config_dir("grin_secret");
+	fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+	file::set_owner_permissions(&dir).unwrap();
+	assert_eq!(
+		fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+		0o700
+	);
+	let path = dir.join(API_SECRET_FILE_NAME);
+	let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+
+	init_api_secret(&path).unwrap();
+	assert_eq!(mode(), 0o600);
+	assert!(init_api_secret(&path).is_err());
+	for (before, after) in [(0o644, 0o600), (0o700, 0o600), (0o400, 0o400)] {
+		fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
+		check_api_secret_file(&path).unwrap();
+		assert_eq!(mode(), after);
+	}
+	fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]
