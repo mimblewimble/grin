@@ -96,6 +96,7 @@ pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 					.arg("/grant:r")
 					.arg(format!("{}:f", u))
 					.arg("/inheritance:r")
+					.arg("/t")
 					.output();
 				match output {
 					Ok(output) => {
