@@ -133,7 +133,8 @@ pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	Ok(())
 }
 
-/// Check the API secret and its permissions
+/// Fail if we can't create the secret, but only warn if we can't
+/// update permissions on an existing file
 fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	if !api_secret_path.exists() {
 		return init_api_secret(api_secret_path);
