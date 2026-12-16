@@ -37,6 +37,8 @@ macro_rules! no_dup {
 pub struct Version {
 	/// Current node API Version (api crate version)
 	pub node_version: String,
+	/// Node user-agent version
+	pub node_user_agent: String,
 	/// Block header version
 	pub block_header_version: u16,
 }
