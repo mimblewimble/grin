@@ -129,6 +129,11 @@ pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	if first_line.is_none() || first_line.unwrap().is_err() {
 		fs::remove_file(api_secret_path)?;
 		init_api_secret(api_secret_path)?;
+	} else {
+		if let Err(e) = file::set_owner_permissions(api_secret_path) {
+			let path = api_secret_path.display();
+			eprintln!("Cannot ensure owner permissions for {path}: {e}");
+		}
 	}
 	Ok(())
 }
@@ -140,11 +145,6 @@ fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 		return init_api_secret(api_secret_path);
 	}
 	check_api_secret(api_secret_path)?;
-
-	if let Err(e) = file::set_owner_permissions(api_secret_path) {
-		let path = api_secret_path.display();
-		eprintln!("Cannot ensure owner permissions for {path}: {e}");
-	}
 	Ok(())
 }
 
