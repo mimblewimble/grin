@@ -120,7 +120,7 @@ pub fn init_api_secret(api_secret_path: &Path) -> Result<(), ConfigError> {
 	Ok(())
 }
 
-/// Check if file contains a secret and nothing else
+/// Check the secret and warn if permissions can't be updated
 pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	let api_secret_file = File::open(api_secret_path)?;
 	let buf_reader = BufReader::new(api_secret_file);
@@ -128,24 +128,20 @@ pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	let first_line = lines_iter.next();
 	if first_line.is_none() || first_line.unwrap().is_err() {
 		fs::remove_file(api_secret_path)?;
-		init_api_secret(api_secret_path)?;
-	} else {
-		if let Err(e) = file::set_owner_permissions(api_secret_path) {
-			let path = api_secret_path.display();
-			eprintln!("Cannot ensure owner permissions for {path}: {e}");
-		}
+		return init_api_secret(api_secret_path);
+	}
+	if let Err(e) = file::set_owner_permissions(api_secret_path) {
+		let path = api_secret_path.display();
+		eprintln!("Cannot ensure owner permissions for {path}: {e}");
 	}
 	Ok(())
 }
 
-/// Fail if we can't create the secret, but only warn if we can't
-/// update permissions on an existing file
 fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	if !api_secret_path.exists() {
 		return init_api_secret(api_secret_path);
 	}
-	check_api_secret(api_secret_path)?;
-	Ok(())
+	check_api_secret(api_secret_path)
 }
 
 fn resolve_api_secret_path(path: &str, grin_path: &Path) -> PathBuf {
@@ -522,7 +518,7 @@ fn test_secret_permissions() {
 	assert!(init_api_secret(&path).is_err());
 	for (before, after) in [(0o644, 0o600), (0o700, 0o600), (0o400, 0o400)] {
 		fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
-		check_api_secret_file(&path).unwrap();
+		check_api_secret(&path).unwrap();
 		assert_eq!(mode(), after);
 	}
 	fs::remove_dir_all(dir).unwrap();
