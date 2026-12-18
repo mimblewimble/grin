@@ -165,7 +165,14 @@ pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 		if has_owner_permissions(path)? {
 			return Ok(());
 		}
-		let mode = if path.is_dir() { 0o700 } else { 0o600 };
+		let metadata = fs::metadata(path)?;
+		let mode = if metadata.is_dir() {
+			0o700
+		} else if metadata.permissions().readonly() {
+			0o400
+		} else {
+			0o600
+		};
 		fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
 	}
 	Ok(())

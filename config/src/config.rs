@@ -516,7 +516,12 @@ fn test_secret_permissions() {
 	init_api_secret(&path).unwrap();
 	assert_eq!(mode(), 0o600);
 	assert!(init_api_secret(&path).is_err());
-	for (before, after) in [(0o644, 0o600), (0o700, 0o600), (0o400, 0o400)] {
+	for (before, after) in [
+		(0o644, 0o600),
+		(0o700, 0o600),
+		(0o400, 0o400),
+		(0o440, 0o400),
+	] {
 		fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
 		check_api_secret(&path).unwrap();
 		assert_eq!(mode(), after);
