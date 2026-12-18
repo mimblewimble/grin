@@ -25,8 +25,21 @@ use crate::types::{AttachmentMeta, Error, NetAdapter, PeerInfo};
 use chrono::prelude::Utc;
 use rand::{thread_rng, Rng};
 use std::fs::{self, File};
+use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Upper bound on accepted `TxHashSetArchive.bytes` (16 GiB).
+const MAX_TXHASHSET_ARCHIVE_SIZE: u64 = 16 * 1024 * 1024 * 1024;
+
+fn remove_tmp_file(path: &Path) {
+	if let Err(e) = fs::remove_file(path) {
+		if e.kind() != io::ErrorKind::NotFound {
+			warn!("fail to remove tmp file: {:?}. err: {}", path, e);
+		}
+	}
+}
 
 pub struct Protocol {
 	adapter: Arc<dyn NetAdapter>,
@@ -60,6 +73,11 @@ impl MessageHandler for Protocol {
 				"handler: consume: peer {:?} banned, received: {}, dropping.",
 				self.peer_info.addr, message,
 			);
+			if let Message::Attachment(ref update, _) = message {
+				if update.left == 0 {
+					remove_tmp_file(&update.meta.path);
+				}
+			}
 			return Ok(Consumed::Disconnect);
 		}
 
@@ -78,19 +96,19 @@ impl MessageHandler for Protocol {
 						meta.path,
 					);
 
-					let zip = File::open(meta.path.clone())?;
-					let res = self
-						.adapter
-						.txhashset_write(meta.hash, zip, &self.peer_info)?;
+					let write_res = File::open(&meta.path).map_err(Error::from).and_then(|zip| {
+						self.adapter
+							.txhashset_write(meta.hash, zip, &self.peer_info)
+							.map_err(Error::from)
+					});
 
+					remove_tmp_file(&meta.path);
+
+					let res = write_res?;
 					debug!(
 						"handle_payload: txhashset archive for {} at {}, DONE. Data Ok: {}",
 						meta.hash, meta.height, !res
 					);
-
-					if let Err(e) = fs::remove_file(meta.path.clone()) {
-						warn!("fail to remove tmp file: {:?}. err: {}", meta.path, e);
-					}
 				}
 
 				Consumed::None
@@ -296,6 +314,15 @@ impl MessageHandler for Protocol {
 				// Update the sync state requested status
 				self.state_sync_requested.store(false, Ordering::Relaxed);
 
+				if sm_arch.bytes == 0 || sm_arch.bytes > MAX_TXHASHSET_ARCHIVE_SIZE {
+					error!(
+						"handle_payload: invalid txhashset archive size {} for {} at {}",
+						sm_arch.bytes, sm_arch.hash, sm_arch.height,
+					);
+					return Err(Error::BadMessage);
+				}
+				let size = usize::try_from(sm_arch.bytes).map_err(|_| Error::BadMessage)?;
+
 				let start_time = Utc::now();
 				self.adapter
 					.txhashset_download_update(start_time, 0, sm_arch.bytes);
@@ -313,7 +340,7 @@ impl MessageHandler for Protocol {
 					.open(path.clone())?;
 
 				let meta = AttachmentMeta {
-					size: sm_arch.bytes as usize,
+					size,
 					hash: sm_arch.hash,
 					height: sm_arch.height,
 					start_time,
@@ -543,5 +570,321 @@ mod tests {
 			.expect("get header segment handling");
 
 		assert!(matches!(consumed, Consumed::None));
+	}
+
+	struct TxHashSetTestAdapter {
+		tmp_dir: std::path::PathBuf,
+		write_err: bool,
+		banned: bool,
+	}
+
+	impl crate::types::ChainAdapter for TxHashSetTestAdapter {
+		fn total_difficulty(&self) -> Result<Difficulty, chain::Error> {
+			Ok(Difficulty::zero())
+		}
+		fn total_height(&self) -> Result<u64, chain::Error> {
+			Ok(0)
+		}
+		fn get_transaction(
+			&self,
+			_h: crate::core::core::hash::Hash,
+		) -> Option<crate::core::core::Transaction> {
+			None
+		}
+		fn tx_kernel_received(
+			&self,
+			_h: crate::core::core::hash::Hash,
+			_peer_info: &PeerInfo,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn transaction_received(
+			&self,
+			_tx: crate::core::core::Transaction,
+			_stem: bool,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn block_received(
+			&self,
+			_b: crate::core::core::Block,
+			_peer_info: &PeerInfo,
+			_opts: chain::Options,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn compact_block_received(
+			&self,
+			_cb: CompactBlock,
+			_peer_info: &PeerInfo,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn header_received(
+			&self,
+			_bh: crate::core::core::BlockHeader,
+			_peer_info: &PeerInfo,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn headers_received(
+			&self,
+			_bh: &[crate::core::core::BlockHeader],
+			_peer_info: &PeerInfo,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn locate_headers(
+			&self,
+			_hs: &[crate::core::core::hash::Hash],
+		) -> Result<Vec<crate::core::core::BlockHeader>, chain::Error> {
+			Ok(vec![])
+		}
+		fn locate_header_segment(
+			&self,
+			_id: SegmentIdentifier,
+			_peer_info: &PeerInfo,
+		) -> Result<Option<Vec<crate::core::core::BlockHeader>>, chain::Error> {
+			Ok(Some(vec![]))
+		}
+		fn get_block(
+			&self,
+			_h: crate::core::core::hash::Hash,
+			_peer_info: &PeerInfo,
+		) -> Option<crate::core::core::Block> {
+			None
+		}
+		fn txhashset_read(
+			&self,
+			_h: crate::core::core::hash::Hash,
+		) -> Option<crate::types::TxHashSetRead> {
+			None
+		}
+		fn txhashset_archive_header(&self) -> Result<crate::core::core::BlockHeader, chain::Error> {
+			unimplemented!()
+		}
+		fn txhashset_receive_ready(&self) -> bool {
+			true
+		}
+		fn txhashset_write(
+			&self,
+			_h: crate::core::core::hash::Hash,
+			_txhashset_data: File,
+			_peer_info: &PeerInfo,
+		) -> Result<bool, chain::Error> {
+			if self.write_err {
+				Err(chain::Error::Other("simulated write error".into()))
+			} else {
+				Ok(false)
+			}
+		}
+		fn txhashset_download_update(
+			&self,
+			_start_time: chrono::DateTime<Utc>,
+			_downloaded_size: u64,
+			_total_size: u64,
+		) -> bool {
+			true
+		}
+		fn get_tmp_dir(&self) -> std::path::PathBuf {
+			self.tmp_dir.clone()
+		}
+		fn get_tmpfile_pathname(&self, tmpfile_name: String) -> std::path::PathBuf {
+			self.tmp_dir.join(tmpfile_name)
+		}
+		fn get_kernel_segment(
+			&self,
+			_hash: crate::core::core::hash::Hash,
+			_id: SegmentIdentifier,
+		) -> Result<crate::core::core::Segment<crate::core::core::TxKernel>, chain::Error> {
+			unimplemented!()
+		}
+		fn get_bitmap_segment(
+			&self,
+			_hash: crate::core::core::hash::Hash,
+			_id: SegmentIdentifier,
+		) -> Result<
+			(
+				crate::core::core::Segment<chain::txhashset::BitmapChunk>,
+				crate::core::core::hash::Hash,
+			),
+			chain::Error,
+		> {
+			unimplemented!()
+		}
+		fn get_output_segment(
+			&self,
+			_hash: crate::core::core::hash::Hash,
+			_id: SegmentIdentifier,
+		) -> Result<
+			(
+				crate::core::core::Segment<crate::core::core::OutputIdentifier>,
+				crate::core::core::hash::Hash,
+			),
+			chain::Error,
+		> {
+			unimplemented!()
+		}
+		fn get_rangeproof_segment(
+			&self,
+			_hash: crate::core::core::hash::Hash,
+			_id: SegmentIdentifier,
+		) -> Result<crate::core::core::Segment<crate::util::secp::pedersen::RangeProof>, chain::Error>
+		{
+			unimplemented!()
+		}
+		fn receive_bitmap_segment(
+			&self,
+			_block_hash: crate::core::core::hash::Hash,
+			_output_root: crate::core::core::hash::Hash,
+			_segment: crate::core::core::Segment<chain::txhashset::BitmapChunk>,
+			_peer_info: &PeerInfo,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn receive_output_segment(
+			&self,
+			_block_hash: crate::core::core::hash::Hash,
+			_output_root: crate::core::core::hash::Hash,
+			_segment: crate::core::core::Segment<crate::core::core::OutputIdentifier>,
+			_peer_info: &PeerInfo,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn receive_rangeproof_segment(
+			&self,
+			_block_hash: crate::core::core::hash::Hash,
+			_segment: crate::core::core::Segment<crate::util::secp::pedersen::RangeProof>,
+			_peer_info: &PeerInfo,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn receive_kernel_segment(
+			&self,
+			_block_hash: crate::core::core::hash::Hash,
+			_segment: crate::core::core::Segment<crate::core::core::TxKernel>,
+			_peer_info: &PeerInfo,
+		) -> Result<bool, chain::Error> {
+			Ok(true)
+		}
+		fn receive_header_segment(
+			&self,
+			_id: SegmentIdentifier,
+			_headers: &[crate::core::core::BlockHeader],
+			_peer_info: &PeerInfo,
+		) -> Result<crate::types::HeaderSegmentAcceptance, chain::Error> {
+			Ok(crate::types::HeaderSegmentAcceptance::Accepted)
+		}
+	}
+
+	impl NetAdapter for TxHashSetTestAdapter {
+		fn find_peer_addrs(&self, _capab: Capabilities) -> Vec<PeerAddr> {
+			vec![]
+		}
+		fn peer_addrs_received(&self, _addrs: Vec<PeerAddr>) {}
+		fn is_banned(&self, _addr: PeerAddr) -> bool {
+			self.banned
+		}
+		fn peer_difficulty(&self, _addr: PeerAddr, _diff: Difficulty, _height: u64) {}
+	}
+
+	#[test]
+	fn txhashset_archive_rejects_zero_and_oversized_bytes() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let adapter = Arc::new(TxHashSetTestAdapter {
+			tmp_dir: dir.path().to_path_buf(),
+			write_err: false,
+			banned: false,
+		});
+
+		for bad_bytes in [0u64, MAX_TXHASHSET_ARCHIVE_SIZE + 1] {
+			let requested = Arc::new(AtomicBool::new(true));
+			let protocol = Protocol::new(
+				adapter.clone(),
+				test_peer_info(Capabilities::TXHASHSET_HIST),
+				requested.clone(),
+			);
+			let err = protocol
+				.consume(Message::TxHashSetArchive(TxHashSetArchive {
+					height: 100,
+					hash: crate::core::core::hash::ZERO_HASH,
+					bytes: bad_bytes,
+				}))
+				.expect_err("expected BadMessage");
+			assert!(matches!(err, Error::BadMessage));
+			assert!(!requested.load(Ordering::Relaxed));
+		}
+
+		assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+	}
+
+	#[test]
+	fn attachment_tmp_file_removed_when_txhashset_write_errors() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let zip_path = dir.path().join("txhashset-err.zip");
+		fs::write(&zip_path, b"not-a-zip").expect("write tmp");
+		assert!(zip_path.exists());
+
+		let adapter = Arc::new(TxHashSetTestAdapter {
+			tmp_dir: dir.path().to_path_buf(),
+			write_err: true,
+			banned: false,
+		});
+		let protocol = Protocol::new(
+			adapter,
+			test_peer_info(Capabilities::TXHASHSET_HIST),
+			Arc::new(AtomicBool::new(false)),
+		);
+		let meta = Arc::new(AttachmentMeta {
+			size: 9,
+			hash: crate::core::core::hash::ZERO_HASH,
+			height: 100,
+			start_time: Utc::now(),
+			path: zip_path.clone(),
+		});
+		let update = crate::types::AttachmentUpdate {
+			read: 9,
+			left: 0,
+			meta,
+		};
+		let res = protocol.consume(Message::Attachment(update, None));
+		assert!(res.is_err());
+		assert!(!zip_path.exists());
+	}
+
+	#[test]
+	fn attachment_tmp_file_removed_when_peer_banned_on_final_chunk() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let zip_path = dir.path().join("txhashset-banned.zip");
+		fs::write(&zip_path, b"not-a-zip").expect("write tmp");
+		assert!(zip_path.exists());
+
+		let adapter = Arc::new(TxHashSetTestAdapter {
+			tmp_dir: dir.path().to_path_buf(),
+			write_err: false,
+			banned: true,
+		});
+		let protocol = Protocol::new(
+			adapter,
+			test_peer_info(Capabilities::TXHASHSET_HIST),
+			Arc::new(AtomicBool::new(false)),
+		);
+		let meta = Arc::new(AttachmentMeta {
+			size: 9,
+			hash: crate::core::core::hash::ZERO_HASH,
+			height: 100,
+			start_time: Utc::now(),
+			path: zip_path.clone(),
+		});
+		let update = crate::types::AttachmentUpdate {
+			read: 9,
+			left: 0,
+			meta,
+		};
+		let res = protocol
+			.consume(Message::Attachment(update, None))
+			.expect("banned peer returns Disconnect");
+		assert!(matches!(res, Consumed::Disconnect));
+		assert!(!zip_path.exists());
 	}
 }

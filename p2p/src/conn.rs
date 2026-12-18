@@ -25,9 +25,10 @@ use crate::core::ser::ProtocolVersion;
 use crate::msg::{write_message, Consumed, Message, Msg};
 use crate::types::Error;
 use crate::util::{RateCounter, RwLock};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::{Shutdown, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{mpsc, Arc};
@@ -42,6 +43,52 @@ const CHANNEL_TIMEOUT: Duration = Duration::from_millis(1000);
 /// connection. Allows providing an optional response.
 pub trait MessageHandler: Send + 'static {
 	fn consume(&self, message: Message) -> Result<Consumed, Error>;
+}
+
+/// RAII guard for an in-flight attachment file. Closes and removes the partial
+/// temp file on drop unless `finish()` succeeds and hands it off to the handler.
+struct PartialAttachment {
+	file: Option<File>,
+	path: PathBuf,
+}
+
+impl PartialAttachment {
+	fn new(file: File, path: PathBuf) -> Self {
+		Self {
+			file: Some(file),
+			path,
+		}
+	}
+
+	fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+		self.file
+			.as_mut()
+			.expect("partial attachment file open")
+			.write_all(bytes)
+	}
+
+	fn finish(mut self) -> io::Result<()> {
+		self.file
+			.as_mut()
+			.expect("partial attachment file open")
+			.sync_all()?;
+		self.file.take();
+		self.path.clear();
+		Ok(())
+	}
+}
+
+impl Drop for PartialAttachment {
+	fn drop(&mut self) {
+		self.file.take();
+		if !self.path.as_os_str().is_empty() {
+			if let Err(e) = fs::remove_file(&self.path) {
+				if e.kind() != io::ErrorKind::NotFound {
+					warn!("fail to remove partial attachment {:?}: {}", self.path, e);
+				}
+			}
+		}
+	}
 }
 
 // Macro to simplify the boilerplate around I/O and Grin error handling
@@ -236,7 +283,7 @@ where
 				.map(|a| a.to_string())
 				.unwrap_or_else(|_| "?".to_owned());
 			let mut codec = Codec::new(version, reader);
-			let mut attachment: Option<File> = None;
+			let mut attachment: Option<PartialAttachment> = None;
 			loop {
 				// check the close channel
 				if reader_stopped.load(Ordering::Relaxed) {
@@ -284,11 +331,11 @@ where
 							break;
 						}
 						if update.left == 0 {
-							if let Err(e) = a.sync_all() {
+							let completed = attachment.take().expect("active attachment");
+							if let Err(e) = completed.finish() {
 								error!("Unable to sync attachment file: {}", e);
 								break;
 							}
-							attachment.take();
 						}
 
 						Message::Attachment(update, None)
@@ -307,8 +354,9 @@ where
 					}
 					Consumed::Attachment(meta, file) => {
 						// Start attachment
+						let path = meta.path.clone();
 						codec.expect_attachment(meta);
-						attachment = Some(file);
+						attachment = Some(PartialAttachment::new(file, path));
 					}
 					Consumed::Disconnect => break,
 					Consumed::None => {}
@@ -358,4 +406,35 @@ where
 			let _ = writer.shutdown(Shutdown::Both);
 		})?;
 	Ok((reader_thread, writer_thread))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use tempfile::tempdir;
+
+	#[test]
+	fn partial_attachment_removed_on_drop_and_kept_on_finish() {
+		let dir = tempdir().expect("tempdir");
+
+		// Unfinished attachment must be cleaned up on drop (e.g. peer disconnect).
+		let aborted_path = dir.path().join("txhashset-aborted.zip");
+		{
+			let file = File::create(&aborted_path).expect("create aborted");
+			let mut partial = PartialAttachment::new(file, aborted_path.clone());
+			partial.write_all(b"partial").expect("write");
+			assert!(aborted_path.exists());
+		}
+		assert!(!aborted_path.exists());
+
+		// Finished attachment stays on disk for Protocol::consume to process and remove.
+		let completed_path = dir.path().join("txhashset-completed.zip");
+		{
+			let file = File::create(&completed_path).expect("create completed");
+			let mut partial = PartialAttachment::new(file, completed_path.clone());
+			partial.write_all(b"complete").expect("write");
+			partial.finish().expect("finish");
+		}
+		assert!(completed_path.exists());
+	}
 }
