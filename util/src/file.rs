@@ -131,10 +131,10 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
 	Ok(file)
 }
 
-/// Set owner permissions (recursive on Windows)
+/// Set owner permissions recursively
 pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 	#[cfg(windows)]
-	{
+	let (dir, file, info) = {
 		let user = current_process_sid()?;
 		let info = SecurityInformation::Dacl | SecurityInformation::ProtectedDacl;
 		let file = file_permissions(&user)?;
@@ -142,38 +142,41 @@ pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 		let folders = format!("(A;CI;FA;;;{user})");
 		let files = format!("(A;OIIO;FRFW;;;{user})");
 		let dir = parse_descriptor(&format!("D:{folders}{files}"))?;
+		(dir, file, info)
+	};
 
-		for entry in WalkDir::new(path).follow_root_links(false) {
-			let entry = entry?;
-			let kind = entry.file_type();
-			if kind.is_symlink() {
-				if entry.depth() == 0 {
-					return Err(io::Error::other("Cannot set permissions on a symlink"));
-				}
-				continue;
+	for entry in WalkDir::new(path).follow_root_links(false) {
+		let entry = entry?;
+		let path = entry.path();
+		let kind = entry.file_type();
+		if kind.is_symlink() {
+			if entry.depth() == 0 {
+				return Err(io::Error::other("Cannot set permissions on a symlink"));
 			}
+			continue;
+		}
+		#[cfg(windows)]
+		{
 			let sd = if kind.is_dir() { &dir } else { &file };
 			let acl = sd.dacl().ok_or_else(|| io::Error::other("Missing DACL"))?;
-			let path = entry.path();
 			SetNamedSecurityInfo(path, SE_FILE_OBJECT, info, None, None, Some(acl), None)?;
 		}
-	}
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
+		#[cfg(unix)]
+		if kind.is_dir() || kind.is_file() {
+			use std::os::unix::fs::PermissionsExt;
 
-		if has_owner_permissions(path)? {
-			return Ok(());
+			if has_owner_permissions(path)? {
+				continue;
+			}
+			let mode = if kind.is_dir() {
+				0o700
+			} else if entry.metadata()?.permissions().readonly() {
+				0o400
+			} else {
+				0o600
+			};
+			fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
 		}
-		let metadata = fs::metadata(path)?;
-		let mode = if metadata.is_dir() {
-			0o700
-		} else if metadata.permissions().readonly() {
-			0o400
-		} else {
-			0o600
-		};
-		fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
 	}
 	Ok(())
 }

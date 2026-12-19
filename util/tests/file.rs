@@ -107,3 +107,34 @@ fn owner_permissions() -> io::Result<()> {
 	}
 	fs::remove_dir_all(dir)
 }
+
+#[cfg(unix)]
+#[test]
+fn owner_permissions() -> io::Result<()> {
+	use std::os::unix::fs::{symlink, PermissionsExt};
+
+	let root = std::env::temp_dir().join(format!("grin-mode-{}", std::process::id()));
+	fs::create_dir(&root)?;
+	let dir = root.join("dir");
+	let sub = dir.join("sub");
+	fs::create_dir_all(&sub)?;
+	let data = sub.join("data");
+	let secret = dir.join("secret");
+	let outside = root.join("outside");
+	for (path, mode) in [(&data, 0o644), (&secret, 0o440), (&outside, 0o644)] {
+		File::create(path)?.set_permissions(fs::Permissions::from_mode(mode))?;
+	}
+	fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+	fs::set_permissions(&sub, fs::Permissions::from_mode(0o755))?;
+	let link = dir.join("link");
+	symlink(&outside, &link)?;
+
+	file::set_owner_permissions(&dir)?;
+	let mode = |path| fs::metadata(path).map(|m| m.permissions().mode() & 0o7777);
+	assert_eq!(mode(&sub)?, 0o700);
+	assert_eq!(mode(&data)?, 0o600);
+	assert_eq!(mode(&secret)?, 0o400);
+	assert_eq!(mode(&outside)?, 0o644);
+	assert!(file::set_owner_permissions(&link).is_err());
+	fs::remove_dir_all(root)
+}
