@@ -37,7 +37,7 @@ guidelines. More information is available about the
 For all security related issues, Grin has 3 main points of contact:
 
 * davidburkett38@gmail.com [PGP key](https://github.com/mimblewimble/grin-security/blob/master/keys/davidburkett38.asc)
-* john.tromp@gmail.com
+* john.tromp@gmail.com [PGP key](https://github.com/mimblewimble/grin-security/blob/master/keys/johntromp.asc)
 * wiesche89@gmail.com [PGP key](https://github.com/mimblewimble/grin-security/blob/master/keys/wiesche89.asc)
 
 ## Sending Disclosures
