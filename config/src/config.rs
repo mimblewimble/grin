@@ -105,7 +105,8 @@ pub fn initial_chain_type(
 }
 
 /// Create a new API secret file, failing if it already exists
-pub fn init_api_secret(api_secret_path: &Path) -> Result<(), ConfigError> {
+#[allow(clippy::ptr_arg)] // Keep the public signature compatible
+pub fn init_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	let mut api_secret_file = file::create_private_file(api_secret_path).map_err(|e| {
 		ConfigError::FileIOError(
 			api_secret_path.display().to_string(),
@@ -520,6 +521,7 @@ fn test_secret_permissions() {
 		(0o644, 0o600),
 		(0o700, 0o600),
 		(0o400, 0o400),
+		(0o420, 0o400),
 		(0o440, 0o400),
 	] {
 		fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();

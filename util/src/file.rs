@@ -157,17 +157,10 @@ pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 		if kind.is_dir() || kind.is_file() {
 			use std::os::unix::fs::PermissionsExt;
 
-			if has_owner_permissions(path)? {
-				return Ok(());
+			let (mode, target) = owner_modes(metadata);
+			if mode != target {
+				fs::set_permissions(path, fs::Permissions::from_mode(target))?;
 			}
-			let mode = if kind.is_dir() {
-				0o700
-			} else if metadata.permissions().readonly() {
-				0o400
-			} else {
-				0o600
-			};
-			fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
 		}
 		Ok(())
 	})
@@ -224,18 +217,24 @@ fn walk_permissions(
 	first_error.map_or(Ok(()), Err)
 }
 
+#[cfg(unix)]
+fn owner_modes(metadata: &fs::Metadata) -> (u32, u32) {
+	use std::os::unix::fs::PermissionsExt;
+
+	let mode = metadata.permissions().mode() & 0o7777;
+	let target = if metadata.is_dir() {
+		0o700
+	} else {
+		0o400 | (mode & 0o200)
+	};
+	(mode, target)
+}
+
 /// Check owner permissions on Unix
 #[cfg(unix)]
 pub fn has_owner_permissions(path: &Path) -> io::Result<bool> {
-	use std::os::unix::fs::PermissionsExt;
-
-	let metadata = fs::metadata(path)?;
-	let mode = metadata.permissions().mode() & 0o7777;
-	Ok(if metadata.is_dir() {
-		mode == 0o700
-	} else {
-		matches!(mode, 0o400 | 0o600)
-	})
+	let (mode, target) = owner_modes(&fs::metadata(path)?);
+	Ok(mode == target)
 }
 
 #[test]
