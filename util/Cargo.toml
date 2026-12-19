@@ -32,3 +32,6 @@ features = ["bullet-proof-sizing"]
 
 [target.'cfg(windows)'.dependencies]
 windows-permissions = "0.2.4"
+
+[dev-dependencies]
+tempfile = "3.1"

@@ -483,35 +483,13 @@ fn test_bad_config() {
 	}
 }
 
-#[cfg(test)]
-fn temp_config_dir(name: &str) -> PathBuf {
-	let mut test_dir = env::temp_dir();
-	test_dir.push(format!(
-		"{}_{}_{}",
-		name,
-		std::process::id(),
-		std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.unwrap()
-			.as_nanos()
-	));
-	fs::create_dir_all(&test_dir).unwrap();
-	test_dir
-}
-
 #[cfg(unix)]
 #[test]
 fn test_secret_permissions() {
 	use std::os::unix::fs::PermissionsExt;
 
-	let dir = temp_config_dir("grin_secret");
-	fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-	file::set_owner_permissions(&dir).unwrap();
-	assert_eq!(
-		fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-		0o700
-	);
-	let path = dir.join(API_SECRET_FILE_NAME);
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join(API_SECRET_FILE_NAME);
 	let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
 
 	init_api_secret(&path).unwrap();
@@ -528,7 +506,6 @@ fn test_secret_permissions() {
 		check_api_secret(&path).unwrap();
 		assert_eq!(mode(), after);
 	}
-	fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]
@@ -576,11 +553,9 @@ fn check_test_secrets(
 
 #[test]
 fn test_relative_api_secret_paths() {
-	let grin_path = temp_config_dir("grin_config_relative_home");
-	let mut expected_api_secret_path = grin_path.clone();
-	expected_api_secret_path.push(API_SECRET_FILE_NAME);
-	let mut absolute_api_secret_path = temp_config_dir("grin_config_absolute");
-	absolute_api_secret_path.push(API_SECRET_FILE_NAME);
+	let grin_path = env::temp_dir();
+	let expected_api_secret_path = grin_path.join(API_SECRET_FILE_NAME);
+	let absolute_api_secret_path = grin_path.join("other").join(API_SECRET_FILE_NAME);
 
 	let resolved_api_secret_path = resolve_api_secret_path(API_SECRET_FILE_NAME, &grin_path);
 	let resolved_absolute_api_secret_path =
@@ -588,18 +563,15 @@ fn test_relative_api_secret_paths() {
 
 	assert_eq!(resolved_api_secret_path, expected_api_secret_path);
 	assert_eq!(resolved_absolute_api_secret_path, absolute_api_secret_path);
-
-	fs::remove_dir_all(&grin_path).unwrap();
-	fs::remove_dir_all(absolute_api_secret_path.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn test_api_secret_paths() {
 	let current_dir = env::current_dir().unwrap();
-	let test_dir = temp_config_dir("grin_config");
-	let (_config_path, api_secret_path, foreign_api_secret_path) = write_test_config(&test_dir);
+	let dir = tempfile::tempdir().unwrap();
+	let (_config_path, api_secret_path, foreign_api_secret_path) = write_test_config(dir.path());
 
-	env::set_current_dir(&test_dir).unwrap();
+	env::set_current_dir(&dir).unwrap();
 	let res = initial_setup_server(&global::ChainTypes::Mainnet);
 	env::set_current_dir(current_dir).unwrap();
 
@@ -614,14 +586,12 @@ fn test_api_secret_paths() {
 		api_secret_exists,
 		foreign_api_secret_exists,
 	);
-
-	fs::remove_dir_all(&test_dir).unwrap();
 }
 
 #[test]
 fn test_api_secret_paths_config_file() {
-	let test_dir = temp_config_dir("grin_config_file");
-	let (config_path, api_secret_path, foreign_api_secret_path) = write_test_config(&test_dir);
+	let dir = tempfile::tempdir().unwrap();
+	let (config_path, api_secret_path, foreign_api_secret_path) = write_test_config(dir.path());
 
 	let res = load_server_config(config_path.to_str().unwrap());
 	let server_config = res.map(|config| config.members.unwrap().server);
@@ -635,6 +605,4 @@ fn test_api_secret_paths_config_file() {
 		api_secret_exists,
 		foreign_api_secret_exists,
 	);
-
-	fs::remove_dir_all(&test_dir).unwrap();
 }

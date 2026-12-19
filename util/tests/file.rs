@@ -56,22 +56,12 @@ fn owner_permissions() -> io::Result<()> {
 		},
 	};
 
-	let dir = std::env::temp_dir().join(format!("grin-acl-{}", std::process::id()));
-	fs::create_dir(&dir)?;
+	let tmp = tempfile::tempdir()?;
+	let dir = tmp.path();
 	let secret = dir.join("secret");
 	file::create_private_file(&secret)?.write_all(b"test")?;
 	assert!(file::create_private_file(&secret).is_err());
 	assert_eq!(fs::read(&secret)?, b"test");
-
-	let secret_link = dir.join("secret.link");
-	match std::os::windows::fs::symlink_file(&secret, &secret_link) {
-		Ok(()) => {
-			assert!(file::set_owner_permissions(&secret_link).is_err());
-			fs::remove_file(secret_link)?;
-		}
-		Err(e) if e.raw_os_error() == Some(1314) => eprintln!("Symlink privilege missing"),
-		Err(e) => return Err(e),
-	}
 
 	let user = current_process_sid()?;
 	let info = SecurityInformation::Dacl;
@@ -87,7 +77,7 @@ fn owner_permissions() -> io::Result<()> {
 	let acl = shared.dacl().unwrap();
 	SetNamedSecurityInfo(&secret, SE_FILE_OBJECT, info, None, None, Some(acl), None)?;
 
-	file::set_owner_permissions(&dir)?;
+	file::set_owner_permissions(dir)?;
 
 	let subdir = dir.join("subdir");
 	fs::create_dir(&subdir)?;
@@ -105,16 +95,16 @@ fn owner_permissions() -> io::Result<()> {
 		);
 		assert_eq!(ace.flags().contains(AceFlags::Inherited), inherited);
 	}
-	fs::remove_dir_all(dir)
+	tmp.close()
 }
 
 #[cfg(unix)]
 #[test]
 fn owner_permissions() -> io::Result<()> {
-	use std::os::unix::fs::{symlink, PermissionsExt};
+	use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
-	let root = std::env::temp_dir().join(format!("grin-mode-{}", std::process::id()));
-	fs::create_dir(&root)?;
+	let tmp = tempfile::tempdir()?;
+	let root = tmp.path();
 	let dir = root.join("dir");
 	let sub = dir.join("sub");
 	fs::create_dir_all(&sub)?;
@@ -124,7 +114,7 @@ fn owner_permissions() -> io::Result<()> {
 	for (path, mode) in [(&data, 0o644), (&secret, 0o440), (&outside, 0o644)] {
 		File::create(path)?.set_permissions(fs::Permissions::from_mode(mode))?;
 	}
-	fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+	fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
 	// No read access to subdir
 	fs::set_permissions(&sub, fs::Permissions::from_mode(0o300))?;
 	let link = dir.join("link");
@@ -132,10 +122,19 @@ fn owner_permissions() -> io::Result<()> {
 
 	file::set_owner_permissions(&dir)?;
 	let mode = |path| fs::metadata(path).map(|m| m.permissions().mode() & 0o7777);
+	assert_eq!(mode(&dir)?, 0o700);
 	assert_eq!(mode(&sub)?, 0o700);
 	assert_eq!(mode(&data)?, 0o600);
 	assert_eq!(mode(&secret)?, 0o400);
+	assert!(file::set_owner_permissions(&outside.join("")).is_err());
 	assert_eq!(mode(&outside)?, 0o644);
 	assert!(file::set_owner_permissions(&link).is_err());
-	fs::remove_dir_all(root)
+
+	// Skip files with the correct mode
+	let before = data.metadata()?;
+	file::set_owner_permissions(&data)?;
+	let after = data.metadata()?;
+	assert_eq!(before.ctime(), after.ctime());
+	assert_eq!(before.ctime_nsec(), after.ctime_nsec());
+	tmp.close()
 }

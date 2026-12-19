@@ -132,10 +132,13 @@ pub fn create_private_file(path: &Path) -> io::Result<fs::File> {
 }
 
 /// Set owner permissions recursively
+/// Reject a symlink in the last root component and skip nested symlinks
+/// Ignore vanished children and return the first error after the walk
 pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 	#[cfg(windows)]
 	let (dir, file, info) = {
 		let user = current_process_sid()?;
+		// Replace the DACL and disable inheritance from the parent
 		let info = SecurityInformation::Dacl | SecurityInformation::ProtectedDacl;
 		let file = file_permissions(&user)?;
 		// CI = subfolders, OI = files, IO = inherit only, FA = full access
@@ -225,12 +228,13 @@ fn owner_modes(metadata: &fs::Metadata) -> (u32, u32) {
 	let target = if metadata.is_dir() {
 		0o700
 	} else {
+		// Keep the owner's write bit (0600 or 0400)
 		0o400 | (mode & 0o200)
 	};
 	(mode, target)
 }
 
-/// Check owner permissions on Unix
+/// Check owner permissions on a single Unix path, following symlinks
 #[cfg(unix)]
 pub fn has_owner_permissions(path: &Path) -> io::Result<bool> {
 	let (mode, target) = owner_modes(&fs::metadata(path)?);
@@ -241,25 +245,56 @@ pub fn has_owner_permissions(path: &Path) -> io::Result<bool> {
 fn permission_errors() -> io::Result<()> {
 	use io::ErrorKind::{NotFound, PermissionDenied};
 
-	let dir = std::env::temp_dir().join(format!("grin-walk-{}", std::process::id()));
-	fs::create_dir(&dir)?;
+	let tmp = tempfile::tempdir()?;
+	let dir = tmp.path().to_path_buf();
 	for name in ["a", "b", "c"] {
 		fs::File::create(dir.join(name))?;
 	}
 
 	let mut errors = [NotFound, PermissionDenied, io::ErrorKind::Other].into_iter();
-	let result = walk_permissions(&dir, |_, metadata| {
+	let err = walk_permissions(&dir, |_, metadata| {
 		if metadata.is_dir() {
 			return Ok(());
 		}
 		Err(errors.next().unwrap().into())
-	});
-	fs::remove_dir_all(&dir)?;
-
+	})
+	.unwrap_err();
 	assert_eq!(errors.len(), 0);
-	let err = result.unwrap_err();
 	assert_eq!(err.kind(), PermissionDenied);
 	assert!(err.to_string().contains(&dir.display().to_string()));
-	assert_eq!(set_owner_permissions(&dir).unwrap_err().kind(), NotFound);
+	tmp.close()?;
+	let err = set_owner_permissions(&dir).unwrap_err();
+	assert_eq!(err.kind(), NotFound);
+	assert!(err.raw_os_error().is_some());
+	assert!(!err.to_string().contains(&dir.display().to_string()));
 	Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn permission_symlinks() -> io::Result<()> {
+	#[cfg(unix)]
+	use std::os::unix::fs::symlink;
+	#[cfg(windows)]
+	use std::os::windows::fs::symlink_dir as symlink;
+
+	let dir = tempfile::tempdir()?;
+	let link = dir.path().join("link");
+	let target = dir.path().join("target");
+	fs::create_dir(&target)?;
+	match symlink(&target, &link) {
+		Ok(()) => (),
+		#[cfg(windows)]
+		Err(e) if e.raw_os_error() == Some(1314) => return Ok(()), // No symlink privilege
+		Err(e) => return Err(e),
+	}
+
+	for path in [&link, &link.join(""), &link.join(".")] {
+		assert!(set_owner_permissions(path).is_err());
+	}
+
+	walk_permissions(dir.path(), |path, _| {
+		assert_ne!(path, link);
+		Ok(())
+	})
 }
