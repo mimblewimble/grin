@@ -125,7 +125,8 @@ fn owner_permissions() -> io::Result<()> {
 		File::create(path)?.set_permissions(fs::Permissions::from_mode(mode))?;
 	}
 	fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-	fs::set_permissions(&sub, fs::Permissions::from_mode(0o755))?;
+	// No read access to subdir
+	fs::set_permissions(&sub, fs::Permissions::from_mode(0o300))?;
 	let link = dir.join("link");
 	symlink(&outside, &link)?;
 

@@ -145,16 +145,8 @@ pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 		(dir, file, info)
 	};
 
-	for entry in WalkDir::new(path).follow_root_links(false) {
-		let entry = entry?;
-		let path = entry.path();
-		let kind = entry.file_type();
-		if kind.is_symlink() {
-			if entry.depth() == 0 {
-				return Err(io::Error::other("Cannot set permissions on a symlink"));
-			}
-			continue;
-		}
+	walk_permissions(path, |path, metadata| {
+		let kind = metadata.file_type();
 		#[cfg(windows)]
 		{
 			let sd = if kind.is_dir() { &dir } else { &file };
@@ -166,19 +158,70 @@ pub fn set_owner_permissions(path: &Path) -> io::Result<()> {
 			use std::os::unix::fs::PermissionsExt;
 
 			if has_owner_permissions(path)? {
-				continue;
+				return Ok(());
 			}
 			let mode = if kind.is_dir() {
 				0o700
-			} else if entry.metadata()?.permissions().readonly() {
+			} else if metadata.permissions().readonly() {
 				0o400
 			} else {
 				0o600
 			};
 			fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
 		}
+		Ok(())
+	})
+}
+
+fn walk_permissions(
+	root: &Path,
+	mut apply: impl FnMut(&Path, &fs::Metadata) -> io::Result<()>,
+) -> io::Result<()> {
+	// Check the root symlink without trailing `/` or `/.`
+	let trimmed = root.components().as_path();
+	let mut first_error = None;
+	let mut pending = vec![trimmed.to_path_buf()];
+	while let Some(path) = pending.pop() {
+		let mut record = |err: io::Error| {
+			if path == root {
+				first_error.get_or_insert(err);
+			} else if err.kind() != io::ErrorKind::NotFound {
+				first_error.get_or_insert_with(|| {
+					io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+				});
+			}
+		};
+		let Ok(metadata) = path.symlink_metadata().map_err(&mut record) else {
+			continue;
+		};
+		if metadata.is_symlink() {
+			if path == root {
+				return Err(io::Error::other("Cannot set permissions on a symlink"));
+			}
+			continue;
+		}
+
+		if path == root && !metadata.is_dir() && trimmed.as_os_str() != root.as_os_str() {
+			return Err(io::ErrorKind::NotADirectory.into());
+		}
+
+		// Fix directory permissions before read_dir opens it
+		if let Err(err) = apply(&path, &metadata) {
+			record(err);
+		}
+		if metadata.is_dir() {
+			let Ok(entries) = path.read_dir().map_err(&mut record) else {
+				continue;
+			};
+			for entry in entries {
+				match entry {
+					Ok(entry) => pending.push(entry.path()),
+					Err(err) => record(err),
+				}
+			}
+		}
 	}
-	Ok(())
+	first_error.map_or(Ok(()), Err)
 }
 
 /// Check owner permissions on Unix
@@ -193,4 +236,31 @@ pub fn has_owner_permissions(path: &Path) -> io::Result<bool> {
 	} else {
 		matches!(mode, 0o400 | 0o600)
 	})
+}
+
+#[test]
+fn permission_errors() -> io::Result<()> {
+	use io::ErrorKind::{NotFound, PermissionDenied};
+
+	let dir = std::env::temp_dir().join(format!("grin-walk-{}", std::process::id()));
+	fs::create_dir(&dir)?;
+	for name in ["a", "b", "c"] {
+		fs::File::create(dir.join(name))?;
+	}
+
+	let mut errors = [NotFound, PermissionDenied, io::ErrorKind::Other].into_iter();
+	let result = walk_permissions(&dir, |_, metadata| {
+		if metadata.is_dir() {
+			return Ok(());
+		}
+		Err(errors.next().unwrap().into())
+	});
+	fs::remove_dir_all(&dir)?;
+
+	assert_eq!(errors.len(), 0);
+	let err = result.unwrap_err();
+	assert_eq!(err.kind(), PermissionDenied);
+	assert!(err.to_string().contains(&dir.display().to_string()));
+	assert_eq!(set_owner_permissions(&dir).unwrap_err().kind(), NotFound);
+	Ok(())
 }
