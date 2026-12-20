@@ -14,6 +14,7 @@
 
 //! Configuration file management
 
+use p2p::types::{TESTNET_PEER_PORT, USERNET_PEER_PORT};
 use rand::distributions::{Alphanumeric, Distribution};
 use rand::thread_rng;
 use std::env;
@@ -22,13 +23,12 @@ use std::io::prelude::*;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
-use p2p::types::{TESTNET_PEER_PORT, USERNET_PEER_PORT};
-
 use crate::comments::insert_comments;
 use crate::core::global;
 use crate::p2p;
 use crate::servers::ServerConfig;
 use crate::types::{ConfigError, ConfigMembers, GlobalConfig};
+use crate::util::file;
 use crate::util::logger::LoggingConfig;
 
 /// The default file name to use when trying to derive
@@ -104,9 +104,15 @@ pub fn initial_chain_type(
 	Ok(cli_chain_type)
 }
 
-/// Create file with api secret
+/// Create a new API secret file, failing if it already exists
+#[allow(clippy::ptr_arg)] // Keep the public signature compatible
 pub fn init_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
-	let mut api_secret_file = File::create(api_secret_path)?;
+	let mut api_secret_file = file::create_private_file(api_secret_path).map_err(|e| {
+		ConfigError::FileIOError(
+			api_secret_path.display().to_string(),
+			format!("Cannot create API secret ({e})"),
+		)
+	})?;
 	let api_secret: String = Alphanumeric
 		.sample_iter(&mut thread_rng())
 		.take(20)
@@ -115,7 +121,7 @@ pub fn init_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	Ok(())
 }
 
-/// Check if file contains a secret and nothing else
+/// Check the secret and warn if permissions can't be updated
 pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	let api_secret_file = File::open(api_secret_path)?;
 	let buf_reader = BufReader::new(api_secret_file);
@@ -123,18 +129,20 @@ pub fn check_api_secret(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	let first_line = lines_iter.next();
 	if first_line.is_none() || first_line.unwrap().is_err() {
 		fs::remove_file(api_secret_path)?;
-		init_api_secret(api_secret_path)?;
+		return init_api_secret(api_secret_path);
+	}
+	if let Err(e) = file::set_owner_permissions(api_secret_path) {
+		let path = api_secret_path.display();
+		eprintln!("Cannot ensure owner permissions for {path}: {e}");
 	}
 	Ok(())
 }
 
-/// Check that the api secret file exists and is valid
 fn check_api_secret_file(api_secret_path: &PathBuf) -> Result<(), ConfigError> {
 	if !api_secret_path.exists() {
-		init_api_secret(api_secret_path)
-	} else {
-		check_api_secret(api_secret_path)
+		return init_api_secret(api_secret_path);
 	}
+	check_api_secret(api_secret_path)
 }
 
 fn resolve_api_secret_path(path: &str, grin_path: &Path) -> PathBuf {
@@ -475,20 +483,35 @@ fn test_bad_config() {
 	}
 }
 
-#[cfg(test)]
-fn temp_config_dir(name: &str) -> PathBuf {
-	let mut test_dir = env::temp_dir();
-	test_dir.push(format!(
-		"{}_{}_{}",
-		name,
-		std::process::id(),
-		std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.unwrap()
-			.as_nanos()
-	));
-	fs::create_dir_all(&test_dir).unwrap();
-	test_dir
+#[cfg(unix)]
+#[test]
+fn test_secret_permissions() {
+	use std::os::unix::fs::{symlink, PermissionsExt};
+
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join(API_SECRET_FILE_NAME);
+	let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+
+	init_api_secret(&path).unwrap();
+	assert_eq!(mode(), 0o600);
+	assert!(init_api_secret(&path).is_err());
+	for (before, after) in [
+		(0o644, 0o600),
+		(0o700, 0o600),
+		(0o400, 0o400),
+		(0o420, 0o400),
+		(0o440, 0o400),
+	] {
+		fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
+		check_api_secret(&path).unwrap();
+		assert_eq!(mode(), after);
+	}
+
+	fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+	let link = dir.path().join("linked_api_secret");
+	symlink(&path, &link).unwrap();
+	check_api_secret(&link).unwrap();
+	assert_eq!(mode(), 0o644);
 }
 
 #[cfg(test)]
@@ -526,15 +549,19 @@ fn check_test_secrets(
 	);
 	assert!(api_secret_exists);
 	assert!(foreign_api_secret_exists);
+
+	#[cfg(unix)]
+	{
+		assert!(file::has_owner_permissions(api_secret_path).unwrap());
+		assert!(file::has_owner_permissions(foreign_api_secret_path).unwrap());
+	}
 }
 
 #[test]
 fn test_relative_api_secret_paths() {
-	let grin_path = temp_config_dir("grin_config_relative_home");
-	let mut expected_api_secret_path = grin_path.clone();
-	expected_api_secret_path.push(API_SECRET_FILE_NAME);
-	let mut absolute_api_secret_path = temp_config_dir("grin_config_absolute");
-	absolute_api_secret_path.push(API_SECRET_FILE_NAME);
+	let grin_path = env::temp_dir();
+	let expected_api_secret_path = grin_path.join(API_SECRET_FILE_NAME);
+	let absolute_api_secret_path = grin_path.join("other").join(API_SECRET_FILE_NAME);
 
 	let resolved_api_secret_path = resolve_api_secret_path(API_SECRET_FILE_NAME, &grin_path);
 	let resolved_absolute_api_secret_path =
@@ -542,26 +569,21 @@ fn test_relative_api_secret_paths() {
 
 	assert_eq!(resolved_api_secret_path, expected_api_secret_path);
 	assert_eq!(resolved_absolute_api_secret_path, absolute_api_secret_path);
-
-	fs::remove_dir_all(&grin_path).unwrap();
-	fs::remove_dir_all(absolute_api_secret_path.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn test_api_secret_paths() {
 	let current_dir = env::current_dir().unwrap();
-	let test_dir = temp_config_dir("grin_config");
-	let (_config_path, api_secret_path, foreign_api_secret_path) = write_test_config(&test_dir);
+	let dir = tempfile::tempdir().unwrap();
+	let (_config_path, api_secret_path, foreign_api_secret_path) = write_test_config(dir.path());
 
-	env::set_current_dir(&test_dir).unwrap();
+	env::set_current_dir(&dir).unwrap();
 	let res = initial_setup_server(&global::ChainTypes::Mainnet);
 	env::set_current_dir(current_dir).unwrap();
 
 	let server_config = res.map(|config| config.members.unwrap().server);
 	let api_secret_exists = api_secret_path.exists();
 	let foreign_api_secret_exists = foreign_api_secret_path.exists();
-
-	fs::remove_dir_all(&test_dir).unwrap();
 
 	check_test_secrets(
 		server_config.unwrap(),
@@ -574,15 +596,13 @@ fn test_api_secret_paths() {
 
 #[test]
 fn test_api_secret_paths_config_file() {
-	let test_dir = temp_config_dir("grin_config_file");
-	let (config_path, api_secret_path, foreign_api_secret_path) = write_test_config(&test_dir);
+	let dir = tempfile::tempdir().unwrap();
+	let (config_path, api_secret_path, foreign_api_secret_path) = write_test_config(dir.path());
 
 	let res = load_server_config(config_path.to_str().unwrap());
 	let server_config = res.map(|config| config.members.unwrap().server);
 	let api_secret_exists = api_secret_path.exists();
 	let foreign_api_secret_exists = foreign_api_secret_path.exists();
-
-	fs::remove_dir_all(&test_dir).unwrap();
 
 	check_test_secrets(
 		server_config.unwrap(),

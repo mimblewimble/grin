@@ -29,3 +29,9 @@ zeroize = { version = "1.1", features =["zeroize_derive"] }
 #path = "../../rust-secp256k1-zkp"
 version = "0.8.0"
 features = ["bullet-proof-sizing"]
+
+[target.'cfg(windows)'.dependencies]
+windows-permissions = "0.2.4"
+
+[dev-dependencies]
+tempfile = "3.1"

@@ -43,3 +43,98 @@ fn write_files(dir_name: String, root: &Path) -> io::Result<()> {
 	file.write_all(b"Lorem ipsum dolor sit amet, consectetur adipiscing elit")?;
 	Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn owner_permissions() -> io::Result<()> {
+	use windows_permissions::{
+		constants::{AccessRights, AceFlags, SeObjectType::SE_FILE_OBJECT, SecurityInformation},
+		utilities::current_process_sid,
+		wrappers::{
+			ConvertStringSecurityDescriptorToSecurityDescriptor as parse_descriptor,
+			GetNamedSecurityInfo, SetNamedSecurityInfo,
+		},
+	};
+
+	let tmp = tempfile::tempdir()?;
+	let dir = tmp.path();
+	let secret = dir.join("secret");
+	file::create_private_file(&secret)?.write_all(b"test")?;
+	assert!(file::create_private_file(&secret).is_err());
+	assert_eq!(fs::read(&secret)?, b"test");
+
+	let user = current_process_sid()?;
+	let info = SecurityInformation::Dacl;
+	let initial = GetNamedSecurityInfo(&secret, SE_FILE_OBJECT, info)?;
+	let initial_acl = initial.dacl().unwrap();
+	assert_eq!(initial_acl.len(), 1);
+	assert_eq!(initial_acl.get_ace(0).unwrap().sid(), Some(&*user));
+
+	let owner_access = format!("(A;;FRFW;;;{user})");
+	// WD = Everyone
+	let everyone_read = "(A;;FR;;;WD)";
+	let shared = parse_descriptor(&format!("D:{owner_access}{everyone_read}"))?;
+	let acl = shared.dacl().unwrap();
+	SetNamedSecurityInfo(&secret, SE_FILE_OBJECT, info, None, None, Some(acl), None)?;
+
+	file::set_owner_permissions(dir)?;
+
+	let subdir = dir.join("subdir");
+	fs::create_dir(&subdir)?;
+	let child = subdir.join("new");
+	File::create(&child)?;
+	for (path, inherited) in [(&secret, false), (&child, true)] {
+		let sd = GetNamedSecurityInfo(path, SE_FILE_OBJECT, info)?;
+		let acl = sd.dacl().unwrap();
+		assert_eq!(acl.len(), 1);
+		let ace = acl.get_ace(0).unwrap();
+		assert_eq!(ace.sid(), Some(&*user));
+		assert_eq!(
+			ace.mask(),
+			AccessRights::FileGenericRead | AccessRights::FileGenericWrite
+		);
+		assert_eq!(ace.flags().contains(AceFlags::Inherited), inherited);
+	}
+	tmp.close()
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_permissions() -> io::Result<()> {
+	use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+	let tmp = tempfile::tempdir()?;
+	let root = tmp.path();
+	let dir = root.join("dir");
+	let sub = dir.join("sub");
+	fs::create_dir_all(&sub)?;
+	let data = sub.join("data");
+	let secret = dir.join("secret");
+	let outside = root.join("outside");
+	for (path, mode) in [(&data, 0o644), (&secret, 0o440), (&outside, 0o644)] {
+		File::create(path)?.set_permissions(fs::Permissions::from_mode(mode))?;
+	}
+	fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+	// No read access to subdir
+	fs::set_permissions(&sub, fs::Permissions::from_mode(0o300))?;
+	let link = dir.join("link");
+	symlink(&outside, &link)?;
+
+	file::set_owner_permissions(&dir)?;
+	let mode = |path| fs::metadata(path).map(|m| m.permissions().mode() & 0o7777);
+	assert_eq!(mode(&dir)?, 0o700);
+	assert_eq!(mode(&sub)?, 0o700);
+	assert_eq!(mode(&data)?, 0o600);
+	assert_eq!(mode(&secret)?, 0o400);
+	assert!(file::set_owner_permissions(&outside.join("")).is_err());
+	assert_eq!(mode(&outside)?, 0o644);
+	assert!(file::set_owner_permissions(&link).is_err());
+
+	// Skip files with the correct mode
+	let before = data.metadata()?;
+	file::set_owner_permissions(&data)?;
+	let after = data.metadata()?;
+	assert_eq!(before.ctime(), after.ctime());
+	assert_eq!(before.ctime_nsec(), after.ctime_nsec());
+	tmp.close()
+}
