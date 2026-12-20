@@ -486,7 +486,7 @@ fn test_bad_config() {
 #[cfg(unix)]
 #[test]
 fn test_secret_permissions() {
-	use std::os::unix::fs::PermissionsExt;
+	use std::os::unix::fs::{symlink, PermissionsExt};
 
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join(API_SECRET_FILE_NAME);
@@ -506,6 +506,12 @@ fn test_secret_permissions() {
 		check_api_secret(&path).unwrap();
 		assert_eq!(mode(), after);
 	}
+
+	fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+	let link = dir.path().join("linked_api_secret");
+	symlink(&path, &link).unwrap();
+	check_api_secret(&link).unwrap();
+	assert_eq!(mode(), 0o644);
 }
 
 #[cfg(test)]
