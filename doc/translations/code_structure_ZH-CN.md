@@ -2,19 +2,19 @@
 
 *阅读其它语言版本: [English](../code_structure.md).*
 
-Grin 使用 [Rust]（https://www.rust-lang.org/）编写，这是一个内存安全的编译语言。诸如 Cuckoo 挖掘算法之类的性能关键部分都是作为插件构建的，因此可以轻松地在各种硬件的算法实现之间进行交换。Grin 带有 CPU 和实验性 GPU 支持。
+Grin 使用 [Rust](https://www.rust-lang.org/)编写，这是一个内存安全的编译语言。诸如 Cuckoo 挖掘算法之类的性能关键部分都是作为插件构建的，因此可以轻松地在各种硬件的算法实现之间进行交换。Grin 带有 CPU 和实验性 GPU 支持。
 
 ## 项目根目录中的文件
 
 List of files tracked in `git` and some files you'll create when you use grin.
 `git` 中跟踪的文件列表以及使用 grin 时将创建的一些文件。
 
-- [CODE_OF_CONDUCT](../CODE_OF_CONDUCT.md) - 如果您想参与到其中，该做些什么。取自 rust，并稍作修改。
-- [CONTRIBUTING](../CONTRIBUTING.md) - 如何帮助并参与其中成为 grin 的一部分。
-- [Cargo.toml](../Cargo.toml) 和 Cargo.lock（本地创建，*不*在 git 中）- 定义如何编译和构建项目代码。
-- [LICENSE](../LICENSE) - Apache 2.0 license
-- [README](../README.md) - 您应该阅读的第一个文档，同时它列出了包含更多详细信息的进阶阅读。
-- [rustfmt.toml](../rustfmt.toml) - rustfmt 的配置文件。在提交*新*代码之前需要。
+- [CODE_OF_CONDUCT](../../CODE_OF_CONDUCT.md) - 如果您想参与到其中，该做些什么。取自 rust，并稍作修改。
+- [CONTRIBUTING](../../CONTRIBUTING.md) - 如何帮助并参与其中成为 grin 的一部分。
+- [Cargo.toml](../../Cargo.toml) 和 Cargo.lock（本地创建，*不*在 git 中）- 定义如何编译和构建项目代码。
+- [LICENSE](../../LICENSE) - Apache 2.0 license
+- [README](../../README.md) - 您应该阅读的第一个文档，同时它列出了包含更多详细信息的进阶阅读。
+- [rustfmt.toml](../../rustfmt.toml) - rustfmt 的配置文件。在提交*新*代码之前需要。
 
 ## 文件夹结构
 
