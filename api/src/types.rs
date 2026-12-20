@@ -37,6 +37,8 @@ macro_rules! no_dup {
 pub struct Version {
 	/// Current node API Version (api crate version)
 	pub node_version: String,
+	/// Node user-agent version
+	pub node_user_agent: String,
 	/// Block header version
 	pub block_header_version: u16,
 }
@@ -95,7 +97,7 @@ impl Status {
 		Status {
 			chain: global::get_chain_type().shortname(),
 			protocol_version: ser::ProtocolVersion::local().into(),
-			user_agent: p2p::msg::user_agent().to_string(),
+			user_agent: p2p::msg::user_agent(false).to_string(),
 			connections,
 			tip: Tip::from_tip(current_tip),
 			sync_status,

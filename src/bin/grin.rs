@@ -29,6 +29,7 @@ use grin_chain as chain;
 use grin_config as config;
 use grin_core as core;
 use grin_p2p as p2p;
+use grin_p2p::msg::user_agent;
 use grin_servers as servers;
 use grin_util as util;
 use grin_util::logger::LogEntry;
@@ -84,7 +85,7 @@ fn main() {
 fn real_main() -> i32 {
 	let yml = load_yaml!("grin.yml");
 	let args = App::from_yaml(yml)
-		.version(built_info::PKG_VERSION)
+		.version(user_agent(false).replace("MW/Grin ", "").as_str())
 		.get_matches();
 	let mut node_config;
 

@@ -21,7 +21,6 @@ use grin_util::StopState;
 use crate::core::core::hash::Hash;
 use crate::core::global;
 use crate::core::pow::Difficulty;
-use crate::p2p::msg::built_info;
 use crate::p2p::types::PeerAddr;
 use grin_p2p::msg::PeerAddrs;
 use std::fs;
@@ -104,12 +103,7 @@ fn peer_handshake() {
 
 		let peer = server.connect(PeerAddr(peer_addr)).unwrap();
 
-		let git_hash =
-			built_info::GIT_COMMIT_HASH_SHORT.map_or_else(|| "".to_owned(), |v| ".".to_owned() + v);
-		assert!(peer
-			.info
-			.user_agent
-			.ends_with(format!("{}{}", env!("CARGO_PKG_VERSION"), git_hash).as_str()));
+		assert!(peer.info.user_agent.ends_with(env!("CARGO_PKG_VERSION")));
 
 		thread::sleep(time::Duration::from_secs(1));
 
