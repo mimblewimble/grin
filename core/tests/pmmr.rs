@@ -643,3 +643,20 @@ fn check_elements_from_pmmr_index() {
 	assert_eq!(res.1[0].0[3], 6);
 	assert_eq!(res.1[6].0[3], 12);
 }
+
+#[test]
+fn validate_leaf_data() {
+	let mut backend = VecBackend::new();
+	let mut pmmr = PMMR::new(&mut backend);
+	pmmr.push(&TestElem([1; 4])).unwrap();
+	pmmr.push(&TestElem([2; 4])).unwrap();
+	let pos = pmmr.push(&TestElem([3; 4])).unwrap();
+	pmmr.validate().unwrap();
+	let size = pmmr.unpruned_size();
+
+	backend.data.as_mut().unwrap()[2] = TestElem([4; 4]);
+	let mut pmmr = PMMR::at(&mut backend, size);
+	assert!(pmmr.validate().unwrap_err().contains("hash of leaf at 4"));
+	assert!(pmmr.prune(pos).unwrap());
+	pmmr.validate().unwrap();
+}

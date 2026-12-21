@@ -365,6 +365,39 @@ fn pmmr_reload() {
 }
 
 #[test]
+fn pmmr_validate_leaf_data() {
+	let (data_dir, elems) = setup("validate_leaf_data");
+	let open = || {
+		store::pmmr::PMMRBackend::<TestElem>::new(&data_dir, true, ProtocolVersion(1), None)
+			.unwrap()
+	};
+	let size = {
+		let mut backend = open();
+		let size = load(0, &elems[..3], &mut backend);
+		backend.sync().unwrap();
+		let mut pmmr = PMMR::at(&mut backend, size);
+		pmmr.prune(0).unwrap();
+		pmmr.prune(1).unwrap();
+		backend.sync().unwrap();
+		backend.check_compact(2, &Bitmap::new()).unwrap();
+		backend.sync().unwrap();
+		size
+	};
+
+	// Only the third leaf remains after compaction
+	PMMR::at(&mut open(), size).validate().unwrap();
+	let path = std::path::Path::new(&data_dir).join("pmmr_data.bin");
+	fs::write(&path, 0u32.to_be_bytes()).unwrap();
+	let err = PMMR::at(&mut open(), size).validate().unwrap_err();
+	assert!(err.contains("hash of leaf at 4"));
+
+	fs::write(&path, []).unwrap();
+	let err = PMMR::at(&mut open(), size).validate().unwrap_err();
+	assert!(err.contains("missing or unreadable leaf data at 4"));
+	teardown(data_dir);
+}
+
+#[test]
 fn pmmr_rewind() {
 	let (data_dir, elems) = setup("rewind");
 	{
@@ -425,6 +458,7 @@ fn pmmr_rewind() {
 
 		{
 			let pmmr: PMMR<'_, TestElem, _> = PMMR::at(&mut backend, 10);
+			pmmr.validate().unwrap();
 			assert_eq!(pmmr.root().unwrap(), root2);
 		}
 
