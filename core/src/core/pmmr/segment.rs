@@ -19,6 +19,7 @@ use crate::core::pmmr::{self, Backend, ReadablePMMR, ReadonlyPMMR};
 use crate::ser::{Error, PMMRIndexHashable, PMMRable, Readable, Reader, Writeable, Writer};
 use croaring::Bitmap;
 use std::cmp::min;
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Debug;
 
@@ -114,6 +115,9 @@ pub enum SegmentError {
 	/// Mismatch between expected and actual root hash
 	#[error("Root hash mismatch")]
 	Mismatch,
+	/// A carried hash could not be verified
+	#[error("Unverifiable hash at pos {0}")]
+	UnverifiableHash(u64),
 }
 
 /// Tuple that defines a segment of a given PMMR
@@ -255,14 +259,11 @@ impl<T> Segment<T> {
 		self.identifier.segment_pos_range(mmr_size)
 	}
 
-	/// TODO - binary_search_by_key() here (can we assume these are sorted by pos?)
 	fn get_hash(&self, pos0: u64) -> Result<Hash, SegmentError> {
 		self.hash_pos
-			.iter()
-			.zip(&self.hashes)
-			.find(|&(&p, _)| p == pos0)
-			.map(|(_, &h)| h)
-			.ok_or(SegmentError::MissingHash(pos0))
+			.binary_search(&pos0)
+			.map(|idx| self.hashes[idx])
+			.map_err(|_| SegmentError::MissingHash(pos0))
 	}
 
 	/// Get the identifier associated with this segment
@@ -427,6 +428,15 @@ where
 		mmr_size: u64,
 		bitmap: Option<&Bitmap>,
 	) -> Result<Option<Hash>, SegmentError> {
+		self.root_with_hashes(mmr_size, bitmap, &mut HashMap::new())
+	}
+
+	fn root_with_hashes(
+		&self,
+		mmr_size: u64,
+		bitmap: Option<&Bitmap>,
+		known: &mut HashMap<u64, Hash>,
+	) -> Result<Option<Hash>, SegmentError> {
 		let (segment_first_pos, segment_last_pos) = self.segment_pos_range(mmr_size);
 		let mut hashes = Vec::<Option<Hash>>::with_capacity(2 * (self.identifier.height as usize));
 		let mut leaves0 = self.leaf_pos.iter().zip(&self.leaf_data);
@@ -474,10 +484,12 @@ where
 						(Some(l), Some(r)) => Some((l, r).hash_with_index(pos0)),
 						(None, Some(r)) => {
 							let l = self.get_hash(left_child_pos - 1)?;
+							known.insert(left_child_pos - 1, l);
 							Some((l, r).hash_with_index(pos0))
 						}
 						(Some(l), None) => {
 							let r = self.get_hash(right_child_pos - 1)?;
+							known.insert(right_child_pos - 1, r);
 							Some((l, r).hash_with_index(pos0))
 						}
 					}
@@ -492,6 +504,11 @@ where
 					)
 				}
 			};
+			if !self.hash_pos.is_empty() {
+				if let Some(h) = hash {
+					known.insert(pos0, h);
+				}
+			}
 			hashes.push(hash);
 		}
 
@@ -511,7 +528,9 @@ where
 					.ok_or_else(|| SegmentError::MissingHash(1 + pos0))?;
 				if lhash.is_none() && bitmap.is_some() {
 					// If this entire peak is pruned, load it from the segment hashes
-					lhash = Some(self.get_hash(pos0)?);
+					let h = self.get_hash(pos0)?;
+					known.insert(pos0, h);
+					lhash = Some(h);
 				}
 				let lhash = lhash.ok_or_else(|| SegmentError::MissingHash(1 + pos0))?;
 
@@ -530,7 +549,16 @@ where
 		mmr_size: u64,
 		bitmap: Option<&Bitmap>,
 	) -> Result<(Hash, u64), SegmentError> {
-		let root = self.root(mmr_size, bitmap)?;
+		self.first_unpruned_parent_with_hashes(mmr_size, bitmap, &mut HashMap::new())
+	}
+
+	fn first_unpruned_parent_with_hashes(
+		&self,
+		mmr_size: u64,
+		bitmap: Option<&Bitmap>,
+		known: &mut HashMap<u64, Hash>,
+	) -> Result<(Hash, u64), SegmentError> {
+		let root = self.root_with_hashes(mmr_size, bitmap, known)?;
 		let (_, last) = self.segment_pos_range(mmr_size);
 		if let Some(root) = root {
 			return Ok((root, 1 + last));
@@ -540,14 +568,15 @@ where
 
 		let mut cardinality = 0;
 		let mut pos0 = last;
-		let mut hash = Err(SegmentError::MissingHash(last));
+		let mut error = SegmentError::MissingHash(last);
 		let mut family_branch = pmmr::family_branch(last, mmr_size).into_iter();
 		while cardinality == 0 {
-			hash = self.get_hash(pos0).map(|h| (h, 1 + pos0));
-			if hash.is_ok() {
-				// Return early in case a lower level hash is already present
-				// This can occur if both child trees are pruned but compaction hasn't run yet
-				return hash;
+			match self.get_hash(pos0) {
+				Ok(h) => {
+					known.insert(pos0, h);
+					return Ok((h, 1 + pos0));
+				}
+				Err(err) => error = err,
 			}
 
 			if let Some((p0, _)) = family_branch.next() {
@@ -559,7 +588,38 @@ where
 				break;
 			}
 		}
-		hash
+		Err(error)
+	}
+
+	/// Check every carried hash against the verified root
+	fn verify_carried_hashes(&self, mut known: HashMap<u64, Hash>) -> Result<(), SegmentError> {
+		// Check parents before their children
+		for (&pos0, hash) in self.hash_pos.iter().zip(&self.hashes).rev() {
+			if known.get(&pos0) != Some(hash) {
+				return Err(SegmentError::UnverifiableHash(pos0));
+			}
+			let height = pmmr::bintree_postorder_height(pos0);
+			if height == 0 {
+				continue;
+			}
+			let left_pos0 = pos0 - (1 << height);
+			let right_pos0 = pos0 - 1;
+			let left = known
+				.get(&left_pos0)
+				.copied()
+				.or_else(|| self.get_hash(left_pos0).ok());
+			let right = known
+				.get(&right_pos0)
+				.copied()
+				.or_else(|| self.get_hash(right_pos0).ok());
+			if let (Some(l), Some(r)) = (left, right) {
+				if (l, r).hash_with_index(pos0) == *hash {
+					known.insert(left_pos0, l);
+					known.insert(right_pos0, r);
+				}
+			}
+		}
+		Ok(())
 	}
 
 	/// Check validity of the segment by calculating its root and validating the merkle proof
@@ -570,7 +630,9 @@ where
 		mmr_root: Hash,
 	) -> Result<(), SegmentError> {
 		let (first, last) = self.segment_pos_range(mmr_size);
-		let (segment_root, segment_unpruned_pos) = self.first_unpruned_parent(mmr_size, bitmap)?;
+		let mut known = HashMap::new();
+		let (segment_root, segment_unpruned_pos) =
+			self.first_unpruned_parent_with_hashes(mmr_size, bitmap, &mut known)?;
 		self.proof.validate(
 			mmr_size,
 			mmr_root,
@@ -578,7 +640,8 @@ where
 			last,
 			segment_root,
 			segment_unpruned_pos,
-		)
+		)?;
+		self.verify_carried_hashes(known)
 	}
 
 	/// Check validity of the segment by calculating its root and validating the merkle proof
@@ -593,7 +656,9 @@ where
 		other_is_left: bool,
 	) -> Result<(), SegmentError> {
 		let (first, last) = self.segment_pos_range(mmr_size);
-		let (segment_root, segment_unpruned_pos) = self.first_unpruned_parent(mmr_size, bitmap)?;
+		let mut known = HashMap::new();
+		let (segment_root, segment_unpruned_pos) =
+			self.first_unpruned_parent_with_hashes(mmr_size, bitmap, &mut known)?;
 		self.proof.validate_with(
 			mmr_size,
 			mmr_root,
@@ -604,7 +669,8 @@ where
 			hash_last_pos,
 			other_root,
 			other_is_left,
-		)
+		)?;
+		self.verify_carried_hashes(known)
 	}
 }
 

@@ -246,12 +246,9 @@ where
 
 	/// Push a pruned subtree into the PMMR
 	pub fn push_pruned_subtree(&mut self, hash: Hash, pos0: u64) -> Result<(), String> {
-		// First append the subtree
-		self.backend.append_pruned_subtree(hash, pos0)?;
-		self.size = pos0 + 1;
-
 		let mut pos = pos0;
 		let mut current_hash = hash;
+		let mut parent_hashes = vec![];
 
 		let (peak_map, _) = peak_map_height(pos);
 
@@ -270,9 +267,13 @@ where
 				.ok_or("missing left sibling in tree, should not have been pruned")?;
 			pos = parent;
 			current_hash = (left_hash, current_hash).hash_with_index(parent);
-			self.backend.append_hash(current_hash)?;
+			parent_hashes.push(current_hash);
 		}
 
+		self.backend.append_pruned_subtree(hash, pos0)?;
+		for parent_hash in parent_hashes {
+			self.backend.append_hash(parent_hash)?;
+		}
 		// Round size up to next leaf, ready for insertion
 		self.size = crate::core::pmmr::round_up_to_leaf_pos(pos);
 		Ok(())

@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::core::core::hash::DefaultHashable;
+use crate::core::core::hash::{DefaultHashable, Hash};
 use crate::core::core::pmmr;
-use crate::core::core::pmmr::segment::{Segment, SegmentIdentifier};
+use crate::core::core::pmmr::segment::{Segment, SegmentError, SegmentIdentifier};
 use crate::core::core::pmmr::{Backend, ReadablePMMR, ReadonlyPMMR, PMMR};
 use crate::core::ser::{
 	BinReader, BinWriter, DeserializationMode, Error, PMMRable, ProtocolVersion, Readable, Reader,
@@ -325,6 +325,77 @@ fn pruned_segment() {
 
 	std::mem::drop(ba);
 	fs::remove_dir_all(&data_dir).unwrap();
+}
+
+#[test]
+fn segment_hash_validation() {
+	let dir = tempfile::tempdir().unwrap();
+
+	let n_leaves = 16;
+	let mut ba = PMMRBackend::new(dir.path(), true, ProtocolVersion(1), None).unwrap();
+	let mut mmr = PMMR::new(&mut ba);
+	for i in 0..n_leaves {
+		mmr.push(&TestElem([i / 7, i / 5, i / 3, i])).unwrap();
+	}
+	let last_pos = mmr.unpruned_size();
+	let root = mmr.root().unwrap();
+
+	let mut bitmap = Bitmap::new();
+	bitmap.add_range(0..n_leaves);
+
+	// Reject a wrong hash even when the root still matches
+	let id = SegmentIdentifier { height: 2, idx: 0 };
+	let ro_mmr = ReadonlyPMMR::at(&ba, last_pos);
+	let segment = Segment::from_pmmr(id, &ro_mmr, true).unwrap();
+	segment.validate(last_pos, Some(&bitmap), root).unwrap();
+	let (sid, hash_pos, mut hashes, leaf_pos, leaf_data, proof) = segment.parts();
+	let idx = hash_pos.iter().position(|&p| p == 2).unwrap();
+	hashes[idx] = Hash::default();
+	let tampered = Segment::from_parts(sid, hash_pos, hashes, leaf_pos, leaf_data, proof);
+	assert_eq!(
+		tampered.validate(last_pos, Some(&bitmap), root),
+		Err(SegmentError::UnverifiableHash(2))
+	);
+
+	// Save child hashes before compacting the pruned segment
+	let mut mmr = PMMR::at(&mut ba, last_pos);
+	prune(&mut mmr, &mut bitmap, &[4, 5, 6, 7]);
+	ba.sync().unwrap();
+	let h9 = ba.get_hash(9).unwrap();
+	let h12 = ba.get_hash(12).unwrap();
+	ba.check_compact(last_pos, &Bitmap::new()).unwrap();
+	ba.sync().unwrap();
+
+	let id = SegmentIdentifier { height: 2, idx: 1 };
+	let ro_mmr = ReadonlyPMMR::at(&ba, last_pos);
+	let segment = Segment::from_pmmr(id, &ro_mmr, true).unwrap();
+	assert_eq!(segment.hash_iter().count(), 1);
+	segment.validate(last_pos, Some(&bitmap), root).unwrap();
+
+	// Accept valid extra hashes from an uncompacted peer
+	let (sid, mut hash_pos, mut hashes, leaf_pos, leaf_data, proof) = segment.parts();
+	let mut dense_hash_pos = hash_pos.clone();
+	let mut dense_hashes = hashes.clone();
+	dense_hash_pos.splice(0..0, [9, 12]);
+	dense_hashes.splice(0..0, [h9, h12]);
+	let dense = Segment::from_parts(
+		sid,
+		dense_hash_pos,
+		dense_hashes,
+		leaf_pos.clone(),
+		leaf_data.clone(),
+		proof.clone(),
+	);
+	dense.validate(last_pos, Some(&bitmap), root).unwrap();
+
+	// Reject an extra hash that does not match its parent
+	hash_pos.insert(0, 9);
+	hashes.insert(0, Hash::default());
+	let tampered = Segment::from_parts(sid, hash_pos, hashes, leaf_pos, leaf_data, proof);
+	assert_eq!(
+		tampered.validate(last_pos, Some(&bitmap), root),
+		Err(SegmentError::UnverifiableHash(9))
+	);
 }
 
 #[test]
