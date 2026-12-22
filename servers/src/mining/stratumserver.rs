@@ -383,7 +383,8 @@ impl Handler {
 				.last_block()
 				.ok_or(RpcError::internal_error())?
 				.header
-				.height || b.is_none()
+				.height
+			|| b.is_none()
 		{
 			// Return error status
 			error!(
@@ -1631,7 +1632,7 @@ mod tests {
 		let run_stop_state = stop_state.clone();
 		let request_handler = handler.clone();
 		let (done_tx, done_rx) = std::sync::mpsc::channel();
-		thread::spawn(move || {
+		let handler_thread = thread::spawn(move || {
 			global::set_local_chain_type(ChainTypes::AutomatedTesting);
 			handler.run(&config, &tx_pool, run_stop_state);
 			let _ = done_tx.send(());
@@ -1639,7 +1640,7 @@ mod tests {
 
 		assert_eq!(accepted_rx.recv_timeout(Duration::from_secs(1)), Ok(()));
 		let (request_tx, request_rx) = std::sync::mpsc::channel();
-		thread::spawn(move || {
+		let request_thread = thread::spawn(move || {
 			request_handler.build_block_template();
 			let _ = request_tx.send(());
 		});
@@ -1649,6 +1650,8 @@ mod tests {
 		assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)), Ok(()));
 		let _ = wallet_stop_tx.send(());
 		wallet_thread.join().unwrap();
+		handler_thread.join().unwrap();
+		request_thread.join().unwrap();
 	}
 
 	fn setup_handler(dir: &Path) -> Arc<Handler> {
