@@ -504,7 +504,7 @@ mod tests {
 	fn get_header_segment_returns_header_segment_response() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let protocol = Protocol::new(
-			Arc::new(DummyAdapter {}),
+			Arc::new(DummyAdapter::default()),
 			test_peer_info(Capabilities::default()),
 			Arc::new(Mutex::new(None)),
 		);
@@ -537,7 +537,7 @@ mod tests {
 	#[test]
 	fn get_header_segment_requires_pihd_capability() {
 		let protocol = Protocol::new(
-			Arc::new(DummyAdapter {}),
+			Arc::new(DummyAdapter::default()),
 			test_peer_info(Capabilities::HEADER_HIST),
 			Arc::new(Mutex::new(None)),
 		);
@@ -556,21 +556,33 @@ mod tests {
 	fn archive_request_binding() {
 		let hash = Hash::from_vec(&[1; 32]);
 		let protocol = Protocol::new(
-			Arc::new(DummyAdapter {}),
+			Arc::new(DummyAdapter {
+				txhashset_dir: Some(tempfile::tempdir().unwrap()),
+			}),
 			test_peer_info(Capabilities::default()),
 			Arc::new(Mutex::new(Some((20, hash)))),
 		);
+		let archive = |height, hash| {
+			Message::TxHashSetArchive(TxHashSetArchive {
+				height,
+				hash,
+				bytes: 1,
+			})
+		};
 		assert!(matches!(
-			protocol.claim_txhashset_request(21, hash),
+			protocol.consume(archive(21, hash)),
 			Err(Error::BadMessage)
 		));
 		assert!(matches!(
-			protocol.claim_txhashset_request(20, Hash::from_vec(&[2; 32])),
+			protocol.consume(archive(20, Hash::from_vec(&[2; 32]))),
 			Err(Error::BadMessage)
 		));
-		assert!(protocol.claim_txhashset_request(20, hash).is_ok());
 		assert!(matches!(
-			protocol.claim_txhashset_request(20, hash),
+			protocol.consume(archive(20, hash)).unwrap(),
+			Consumed::Attachment(_, _)
+		));
+		assert!(matches!(
+			protocol.consume(archive(20, hash)),
 			Err(Error::BadMessage)
 		));
 	}

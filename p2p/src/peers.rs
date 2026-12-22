@@ -62,14 +62,19 @@ impl Peers {
 	/// Adds the peer to our internal peer mapping and records the connection.
 	pub fn add_connected(&self, peer: Arc<Peer>) -> Result<(), Error> {
 		let peer_data = Self::connected_peer_data(&peer.info);
-		{
+		let previous = {
 			// Scope for peers vector lock - don't hold the peers lock while adding to db.
 			let mut peers = self.peers.try_write_for(LOCK_TIMEOUT).ok_or_else(|| {
 				error!("add_connected: failed to get peers lock");
 				Error::Timeout
 			})?;
 			debug!("Adding newly connected peer {}.", peer_data.addr);
-			peers.insert(peer_data.addr, peer);
+			peers.insert(peer_data.addr, peer.clone())
+		};
+		if let Some(previous) = previous {
+			if !Arc::ptr_eq(&previous, &peer) {
+				previous.stop("connection replaced");
+			}
 		}
 		self.save_connected_peer(&peer_data);
 		Ok(())
@@ -251,7 +256,12 @@ impl Peers {
 						}
 					};
 					p.stop("broadcast error");
-					peers.remove(&p.info.addr);
+					if peers
+						.get(&p.info.addr)
+						.is_some_and(|peer| Arc::ptr_eq(peer, &p))
+					{
+						peers.remove(&p.info.addr);
+					}
 				}
 			}
 		}
@@ -1053,5 +1063,68 @@ impl<I: Iterator<Item = Arc<Peer>>> PeersIter<I> {
 	/// Count the current (filtered) peers.
 	pub fn count(self) -> usize {
 		self.iter.count()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{handshake::Handshake, DummyAdapter};
+	use std::net::{TcpListener, TcpStream};
+	use std::thread;
+	use std::time::{Duration as StdDuration, Instant};
+
+	#[test]
+	fn replaced_peer() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let dir = tempfile::tempdir().unwrap();
+		let peers = Peers::new(
+			PeerStore::new(dir.path().to_str().unwrap()).unwrap(),
+			Arc::new(DummyAdapter::default()),
+			P2PConfig::default(),
+		);
+		let addr = PeerAddr("127.0.0.1:13414".parse().unwrap());
+		let mut clients = Vec::new();
+		let mut connect = || {
+			let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+			let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+			let client = thread::spawn(move || {
+				global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+				Handshake::new(Default::default(), Default::default())
+					.initiate(Capabilities::UNKNOWN, Difficulty::zero(), addr, &mut socket)
+					.unwrap();
+				socket
+			});
+			let (socket, _) = listener.accept().unwrap();
+			let peer = Arc::new(
+				Peer::accept(
+					socket,
+					Capabilities::UNKNOWN,
+					Difficulty::zero(),
+					&Handshake::new(Default::default(), Default::default()),
+					Arc::new(DummyAdapter::default()),
+				)
+				.unwrap(),
+			);
+			clients.push(client.join().unwrap());
+			peer
+		};
+		let old = connect();
+		peers.add_connected(old.clone()).unwrap();
+		let current = connect();
+		peers.add_connected(current.clone()).unwrap();
+		let deadline = Instant::now() + StdDuration::from_secs(5);
+		while old.is_connected() && Instant::now() < deadline {
+			thread::sleep(StdDuration::from_millis(10));
+		}
+		assert!(!old.is_connected());
+		let next = connect();
+		peers.broadcast("replacement", |_| {
+			peers.add_connected(next.clone()).unwrap();
+			Err(Error::Timeout)
+		});
+		assert!(Arc::ptr_eq(&peers.get_connected_peer(addr).unwrap(), &next));
+		assert!(next.is_connected());
+		peers.stop();
 	}
 }

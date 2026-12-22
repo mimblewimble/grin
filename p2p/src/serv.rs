@@ -126,7 +126,8 @@ impl Server {
 								io::ErrorKind::UnexpectedEof
 									| io::ErrorKind::ConnectionAborted
 									| io::ErrorKind::ConnectionReset
-									| io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut
+									| io::ErrorKind::BrokenPipe
+									| io::ErrorKind::TimedOut
 							) {
 								debug!(
 									"Temporary peer connection error from {}: {:?}",
@@ -317,7 +318,11 @@ impl Server {
 }
 
 /// A no-op network adapter used for testing.
-pub struct DummyAdapter {}
+#[cfg_attr(test, derive(Default))]
+pub struct DummyAdapter {
+	#[cfg(test)]
+	pub(crate) txhashset_dir: Option<tempfile::TempDir>,
+}
 
 impl ChainAdapter for DummyAdapter {
 	fn total_difficulty(&self) -> Result<Difficulty, chain::Error> {
@@ -391,7 +396,14 @@ impl ChainAdapter for DummyAdapter {
 	}
 
 	fn txhashset_receive_ready(&self) -> bool {
-		false
+		#[cfg(test)]
+		{
+			self.txhashset_dir.is_some()
+		}
+		#[cfg(not(test))]
+		{
+			false
+		}
 	}
 
 	fn txhashset_write(
@@ -417,6 +429,10 @@ impl ChainAdapter for DummyAdapter {
 	}
 
 	fn get_tmpfile_pathname(&self, _tmpfile_name: String) -> PathBuf {
+		#[cfg(test)]
+		if let Some(dir) = &self.txhashset_dir {
+			return dir.path().join(_tmpfile_name);
+		}
 		unimplemented!()
 	}
 
