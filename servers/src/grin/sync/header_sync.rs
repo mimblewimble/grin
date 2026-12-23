@@ -14,7 +14,7 @@
 
 use chrono::prelude::{DateTime, Utc};
 use chrono::Duration;
-use rand::seq::{IteratorRandom, SliceRandom};
+use rand::seq::SliceRandom;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -125,7 +125,7 @@ impl HeaderSync {
 				.as_ref()
 				.and_then(|req| peers.clone().connected().by_addr(req.peer_addr))
 				.filter(|peer| peer.info.total_difficulty() > sync_head.total_difficulty)
-				.or_else(|| self.choose_sync_peer(peers.clone()));
+				.or_else(|| self.choose_sync_peer(peers, sync_head.total_difficulty));
 			if let Some(sync_peer) = sync_peer {
 				let (peer_height, peer_diff) = {
 					let info = sync_peer.info.live_info.read();
@@ -423,12 +423,25 @@ impl HeaderSync {
 	fn choose_sync_peer(
 		&self,
 		peers: p2p::PeersIter<std::vec::IntoIter<Arc<Peer>>>,
+		local_diff: Difficulty,
 	) -> Option<Arc<Peer>> {
 		let peers_iter = || {
 			peers
 				.clone()
 				.with_capabilities(Capabilities::HEADER_HIST)
+				.with_filter(|peer| !self.peers.is_blocked(peer.info.addr))
 				.connected()
+		};
+
+		let now = Utc::now();
+		let prefer_available = peers_iter()
+			.with_difficulty(|diff| diff > local_diff)
+			.into_iter()
+			.any(|peer| self.pihd_peer_available(peer.info.addr, now));
+		let peers_iter = || {
+			peers_iter().with_filter(|peer| {
+				!prefer_available || self.pihd_peer_available(peer.info.addr, now)
+			})
 		};
 
 		// Filter peers further based on max difficulty.
@@ -475,10 +488,12 @@ impl HeaderSync {
 
 	fn pihd_header_sync(&mut self, sync_head: chain::Tip, mut peers: Vec<Arc<Peer>>) {
 		let now = Utc::now();
-		let mut rng = rand::thread_rng();
 		self.pihd_peer_failures
 			.retain(|failure| retain_pihd_peer_failure(failure, now));
 		self.pihd_stalling_ts.get_or_insert(now);
+		let initial = (pihd_params::MAX_REQUESTS_PER_TICK / peers.len().max(2)).max(1);
+		let expiry = Duration::seconds(pihd_params::PEER_FAILURE_WINDOW_SECS);
+		let timeout = pihd_params::PIHD_HEADER_REQUEST_TIMEOUT_SECS * 1000;
 		let mut attempts = 0;
 		let next_idx = p2p::types::next_pihd_header_segment_idx(sync_head.height);
 		let mut segment_idx = next_idx;
@@ -489,74 +504,57 @@ impl HeaderSync {
 				height: PIHD_HEADER_SEGMENT_HEIGHT,
 				idx: segment_idx,
 			};
-			let start_height = match p2p::pihd_header_segment_start_height(identifier) {
-				Some(height) => height,
-				None => return,
+			let Some(start_height) = p2p::pihd_header_segment_start_height(identifier) else {
+				return;
 			};
 			if self.sync_state.contains_pihd_header_segment(identifier) {
 				segment_idx += 1;
 				continue;
 			}
-			let can_request = |peer: &&Arc<Peer>, max_in_flight| {
-				peer.info.height() >= start_height
-					&& self
-						.sync_state
-						.pending_pihd_segments_count_from(peer.info.addr.0)
-						< max_in_flight
-			};
+			let lookahead = segment_idx > next_idx;
 			let peer = peers
 				.iter()
-				.filter(|peer| peer.info.is_outbound())
-				.filter(|peer| can_request(peer, pihd_params::MAX_IN_FLIGHT_SEGMENTS_PER_PEER))
-				.choose(&mut rng)
-				.cloned()
-				.or_else(|| {
-					peers
-						.iter()
-						.filter(|peer| peer.info.is_inbound())
-						.filter(|peer| {
-							can_request(peer, pihd_params::MAX_IN_FLIGHT_SEGMENTS_PER_PEER)
-						})
-						.choose(&mut rng)
-						.cloned()
+				.filter(|peer| peer.info.height() >= start_height)
+				.filter_map(|peer| {
+					let pending = self
+						.sync_state
+						.pending_pihd_segments_count_from(peer.info.addr.0);
+					let response = peer.info.live_info.read().pihd_response;
+					let limit = match response {
+						None => initial,
+						Some((_, at)) if at + expiry <= now => 2,
+						Some((ms, _)) => (timeout / ms.max(1)).max(2) as usize,
+					};
+					let available =
+						pending < limit.min(pihd_params::MAX_IN_FLIGHT_SEGMENTS_PER_PEER);
+					// Wait for the fastest peer only when fetching ahead
+					(available || lookahead && self.pihd_peer_failures.is_empty()).then_some((
+						peer,
+						available,
+						pihd_peer_key(response, pending, peer.info.is_outbound(), lookahead, now),
+					))
 				})
-				.or_else(|| {
-					peers
-						.iter()
-						.filter(|peer| peer.info.is_outbound())
-						.filter(|peer| can_request(peer, pihd_params::MAX_IN_FLIGHT_SEGMENTS))
-						.choose(&mut rng)
-						.cloned()
-				})
-				.or_else(|| {
-					peers
-						.iter()
-						.filter(|peer| peer.info.is_inbound())
-						.filter(|peer| can_request(peer, pihd_params::MAX_IN_FLIGHT_SEGMENTS))
-						.choose(&mut rng)
-						.cloned()
-				});
-			let peer = match peer {
-				Some(peer) => peer,
-				None => return,
-			};
+				.min_by_key(|(_, _, key)| *key);
+			let Some((peer, true, _)) = peer else { return };
 			debug!(
-				"Ask header segment {:?} from {}",
-				identifier, peer.info.addr
+				"Ask header segment {:?} from {} (response_ms: {:?})",
+				identifier,
+				peer.info.addr,
+				peer.info.live_info.read().pihd_response.map(|(ms, _)| ms)
 			);
-			let request = match self.sync_state.request_pihd_header_segment(
+			let Some(request) = self.sync_state.request_pihd_header_segment(
 				identifier,
 				peer.info.addr.0,
 				peer.info.height(),
-			) {
-				Some(request) => request,
-				None => return,
+			) else {
+				return;
 			};
 			attempts += 1;
 			if let Err(e) = peer.send_header_segment_request(identifier) {
 				self.sync_state.remove_pihd_header_segment(&request);
 				debug!("PIHD header request to {} failed: {:?}", peer.info.addr, e);
-				peers.retain(|p| p.info.addr != peer.info.addr);
+				let addr = peer.info.addr;
+				peers.retain(|p| p.info.addr != addr);
 				continue;
 			}
 			segment_idx += 1;
@@ -602,6 +600,37 @@ impl HeaderSync {
 		let locator = self.chain.get_locator_hashes(sync_head, &heights)?;
 		Ok(locator)
 	}
+}
+
+fn pihd_peer_key(
+	response: Option<(i64, DateTime<Utc>)>,
+	pending: usize,
+	outbound: bool,
+	lookahead: bool,
+	now: DateTime<Utc>,
+) -> (bool, i64, bool, usize) {
+	let timeout_ms = pihd_params::PIHD_HEADER_REQUEST_TIMEOUT_SECS * 1000;
+	// Estimates at or above the timeout do not age out
+	let response = response.filter(|(ms, received)| {
+		*ms >= timeout_ms
+			|| *received + Duration::seconds(pihd_params::PEER_FAILURE_WINDOW_SECS) > now
+	});
+	let queued_ms = (pending as i64).saturating_mul(p2p::msg::MIN_MSG_INTERVAL_MS as i64);
+	let score = match response {
+		Some((ms, _)) => ms
+			.max(p2p::msg::MIN_MSG_INTERVAL_MS as i64)
+			.saturating_add(queued_ms),
+		None if lookahead && pending == 0 => 0,
+		None => timeout_ms
+			.saturating_mul(pending as i64 + 1)
+			.saturating_sub(1),
+	};
+	(
+		response.is_some_and(|(ms, _)| ms >= timeout_ms),
+		score,
+		!outbound,
+		pending,
+	)
 }
 
 fn retain_pihd_peer_failure(failure: &PIHDPeerFailure, now: DateTime<Utc>) -> bool {
@@ -778,6 +807,79 @@ mod test {
 				matches!(state.status(), SyncStatus::HeaderSync { sync_head, .. } if sync_head == head)
 			);
 		});
+	}
+
+	#[test]
+	fn test_legacy_peer_selection() {
+		use crate::core::{core::hash::Hash, global};
+		use crate::p2p::handshake::Handshake;
+		use std::net::{TcpListener, TcpStream};
+		with_header_sync(|sync| {
+			let mut connections = Vec::new();
+			for work in [10, 9] {
+				let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+				let addr = PeerAddr(listener.local_addr().unwrap());
+				let remote = std::thread::spawn(move || {
+					global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+					Peer::accept(
+						listener.accept().unwrap().0,
+						Capabilities::HEADER_HIST | Capabilities::PIHD_HIST,
+						Difficulty::from_num(work),
+						&Handshake::new(Hash::default(), Default::default()),
+						Arc::new(p2p::DummyAdapter {}),
+					)
+					.unwrap()
+				});
+				let peer = Arc::new(
+					Peer::connect(
+						TcpStream::connect(addr.0).unwrap(),
+						Capabilities::HEADER_HIST,
+						Difficulty::from_num(1),
+						PeerAddr("127.0.0.1:13414".parse().unwrap()),
+						&Handshake::new(Hash::default(), Default::default()),
+						Arc::new(p2p::DummyAdapter {}),
+					)
+					.unwrap(),
+				);
+				sync.peers.add_connected(peer.clone()).unwrap();
+				connections.push((peer, remote.join().unwrap()));
+			}
+			let failed = connections[0].0.info.addr;
+			let healthy = connections[1].0.info.addr;
+			let choose = |sync: &HeaderSync, diff| {
+				sync.choose_sync_peer(sync.peers.try_iter().unwrap(), Difficulty::from_num(diff))
+					.map(|peer| peer.info.addr)
+			};
+			let now = Utc::now();
+			record_pihd_peer_failure(&mut sync.pihd_peer_failures, failed, now);
+			assert_eq!(choose(sync, 0), Some(healthy));
+			assert_eq!(choose(sync, 9), Some(failed));
+			record_pihd_peer_failure(&mut sync.pihd_peer_failures, healthy, now);
+			assert_eq!(choose(sync, 0), Some(failed));
+			for (peer, remote) in connections {
+				peer.stop("test complete");
+				remote.stop("test complete");
+			}
+		});
+	}
+
+	#[test]
+	fn test_pihd_peer_order() {
+		let now = Utc::now();
+		let key =
+			|ms, pending, outbound| pihd_peer_key(Some((ms, now)), pending, outbound, true, now);
+		assert!(key(15, 2, false) < key(1_000, 0, true));
+		assert!(key(200, 0, true) < key(15, 2, true));
+		assert!(key(100, 0, true) < key(100, 0, false));
+		let next = |ms, outbound| pihd_peer_key(Some((ms, now)), 0, outbound, false, now);
+		assert!(next(100, false) < next(15_000, true));
+		assert!(pihd_peer_key(None, 0, true, true, now) < key(15, 0, true));
+		assert!(key(15, 1, true) < pihd_peer_key(None, 0, true, false, now));
+		assert!(pihd_peer_key(None, 2, true, true, now) < pihd_peer_key(None, 3, true, true, now));
+		let timeout = pihd_params::PIHD_HEADER_REQUEST_TIMEOUT_SECS * 1000;
+		let later = now + Duration::seconds(pihd_params::PEER_FAILURE_WINDOW_SECS + 1);
+		assert!(pihd_peer_key(Some((1_000, now)), 0, true, true, later) < key(200, 0, true));
+		assert!(key(1_000, 0, false) < pihd_peer_key(Some((timeout, now)), 0, true, true, later));
 	}
 
 	#[test]

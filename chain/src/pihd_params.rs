@@ -17,13 +17,13 @@
 //! configuration parameters anywhere
 
 /// Maximum number of in-flight header segment requests.
-pub const MAX_IN_FLIGHT_SEGMENTS: usize = 8;
+pub const MAX_IN_FLIGHT_SEGMENTS: usize = 12;
 
 /// Maximum number of header segment requests to send per sync tick.
 pub const MAX_REQUESTS_PER_TICK: usize = 8;
 
 /// Maximum number of in-flight header segment requests per peer.
-pub const MAX_IN_FLIGHT_SEGMENTS_PER_PEER: usize = 2;
+pub const MAX_IN_FLIGHT_SEGMENTS_PER_PEER: usize = 8;
 
 /// Number of seconds before treating a PIHD header segment request as timed out.
 pub const PIHD_HEADER_REQUEST_TIMEOUT_SECS: i64 = 20;
@@ -43,7 +43,7 @@ pub const PEER_TIMEOUT_COOLDOWN_SECS: i64 = 30;
 /// Number of PIHD peer failures before temporarily blocking a peer.
 pub const MAX_PEER_FAILURES_BEFORE_BLOCK: usize = 3;
 
-/// Number of seconds for retaining PIHD peer failures.
+/// Retention for PIHD failures and response estimates below the request timeout
 pub const PEER_FAILURE_WINDOW_SECS: i64 = 120;
 
 /// Number of seconds PIHD may stall before falling back to legacy header sync.

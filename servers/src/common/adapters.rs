@@ -870,18 +870,19 @@ where
 			);
 			return Ok(false);
 		}
-		let archive_hash = if let Some(hash) = self
+		let Some(request) = self
 			.sync_state
-			.get_pibd_segment_archive_hash(&segment_id, peer_info.addr.0)
-		{
-			hash
-		} else {
+			.pibd_segment_request(&segment_id, peer_info.addr.0)
+		else {
 			debug!(
 				"ignoring unsolicited PIBD segment {:?} from {}",
 				segment_id, peer_info.addr
 			);
 			return Ok(true);
 		};
+		let archive_hash = request.archive_hash;
+		let received = Utc::now();
+		let response_ms = (received - request.request_time).num_milliseconds();
 		let queued = QueuedPIBDSegment {
 			peer_addr: peer_info.addr.0,
 			archive_hash,
@@ -892,6 +893,9 @@ where
 			.try_send(NetAdapterWorkerMessage::PIBDSegment(queued))
 		{
 			Ok(()) => {
+				if response_ms >= 0 {
+					peer_info.live_info.write().pibd_response = Some((response_ms, received));
+				}
 				self.sync_state.remove_pibd_segment_for_archive(
 					&segment_id,
 					peer_info.addr.0,
@@ -974,6 +978,8 @@ where
 		headers: &[BlockHeader],
 		peer_info: &PeerInfo,
 	) {
+		let received = Utc::now();
+		let response_ms = (received - request.request_time).num_milliseconds();
 		let mut cache = self.pihd_header_cache.write();
 		let sync_head = match self.sync_state.status() {
 			SyncStatus::HeaderSync {
@@ -987,6 +993,10 @@ where
 		self.prune_pihd_header_cache(sync_head, &mut cache);
 		if !self.sync_state.mark_pihd_header_segment_responded(&request) {
 			return;
+		}
+		// Ignore negative times after clock adjustments
+		if response_ms >= 0 {
+			peer_info.live_info.write().pihd_response = Some((response_ms, received));
 		}
 		request.responded = true;
 		let id = request.identifier;

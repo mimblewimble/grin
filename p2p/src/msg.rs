@@ -258,6 +258,9 @@ pub fn read_message<T: Readable, R: Read>(
 	}
 }
 
+/// Minimum interval between messages on one connection.
+pub const MIN_MSG_INTERVAL_MS: u64 = 150;
+
 pub fn write_message<W: Write>(
 	stream: &mut W,
 	msg: &Msg,
@@ -267,7 +270,7 @@ pub fn write_message<W: Write>(
 	// This gives a max msg rate of 60000/150 = 400 messages per minute.
 	// Exceeding 500 messages per minute will result in being banned as abusive.
 	if let Some(elapsed) = tracker.sent_bytes.read().elapsed_since_last_msg() {
-		let min_interval: u64 = 150;
+		let min_interval = MIN_MSG_INTERVAL_MS;
 		let sleep_ms = min_interval.saturating_sub(elapsed);
 		if sleep_ms > 0 {
 			thread::sleep(Duration::from_millis(sleep_ms))
