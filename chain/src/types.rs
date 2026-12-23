@@ -315,7 +315,8 @@ pub struct SyncState {
 	/// but it's currently the only place that makes the info
 	/// available where it will be needed (both in the adapter
 	/// and the sync loop)
-	requested_pibd_segments: RwLock<Vec<PIBDSegmentContainer>>,
+	// Keep received segments reserved until the worker finishes
+	requested_pibd_segments: RwLock<Vec<(PIBDSegmentContainer, bool)>>,
 	rejected_pibd_segments: RwLock<Vec<RejectedPIBDSegment>>,
 	rejected_pibd_peers: RwLock<Vec<RejectedPIBDPeer>>,
 	requested_pihd_header_segments: RwLock<Vec<PIHDHeaderSegmentContainer>>,
@@ -608,16 +609,14 @@ impl SyncState {
 	) {
 		debug!("sync_state: tracking PIBD request for {:?}", id);
 		let mut requested_segments = self.requested_pibd_segments.write();
-		if let Some(existing) = requested_segments.iter_mut().find(|i| &i.identifier == id) {
-			existing.request_time = Utc::now();
-			existing.last_peer = Some(peer_addr);
-			existing.archive_hash = archive_hash;
+		let request = PIBDSegmentContainer::new(id.clone(), Some(peer_addr), archive_hash);
+		if let Some(slot) = requested_segments
+			.iter_mut()
+			.find(|(r, _)| &r.identifier == id)
+		{
+			*slot = (request, false);
 		} else {
-			requested_segments.push(PIBDSegmentContainer::new(
-				id.clone(),
-				Some(peer_addr),
-				archive_hash,
-			));
+			requested_segments.push((request, false));
 		}
 	}
 
@@ -626,7 +625,7 @@ impl SyncState {
 		debug!("sync_state: removing PIBD request tracking for {:?}", id);
 		self.requested_pibd_segments
 			.write()
-			.retain(|i| &i.identifier != id);
+			.retain(|(i, _)| &i.identifier != id);
 	}
 
 	/// Remove segment from list only if it is still pending for the given peer.
@@ -638,7 +637,7 @@ impl SyncState {
 		);
 		self.requested_pibd_segments
 			.write()
-			.retain(|i| &i.identifier != id || i.last_peer != Some(peer_addr));
+			.retain(|(i, _)| &i.identifier != id || i.last_peer != Some(peer_addr));
 	}
 
 	/// Remove segment from list only if it is still pending for the given peer and archive.
@@ -654,22 +653,27 @@ impl SyncState {
 			peer_addr,
 			archive_hash
 		);
-		self.requested_pibd_segments.write().retain(|i| {
+		self.requested_pibd_segments.write().retain(|(i, _)| {
 			&i.identifier != id || i.last_peer != Some(peer_addr) || i.archive_hash != archive_hash
 		});
 	}
 
-	/// Return the pending request from the given peer
-	pub fn pibd_segment_request(
+	/// Claim a response once before handing it to the worker
+	pub fn claim_pibd_segment(
 		&self,
 		id: &SegmentTypeIdentifier,
 		peer_addr: SocketAddr,
+		archive_hash: Hash,
 	) -> Option<PIBDSegmentContainer> {
-		self.requested_pibd_segments
-			.read()
-			.iter()
-			.find(|i| &i.identifier == id && i.last_peer == Some(peer_addr))
-			.cloned()
+		let mut requests = self.requested_pibd_segments.write();
+		let (req, queued) = requests.iter_mut().find(|(r, queued)| {
+			!*queued
+				&& &r.identifier == id
+				&& r.last_peer == Some(peer_addr)
+				&& r.archive_hash == archive_hash
+		})?;
+		*queued = true;
+		Some(req.clone())
 	}
 
 	/// Remove segments with request timestamps less than cutoff time
@@ -679,8 +683,8 @@ impl SyncState {
 	) -> Vec<(SegmentTypeIdentifier, Option<SocketAddr>)> {
 		let cutoff_time = Utc::now() - Duration::seconds(timeout_seconds);
 		let mut removed_segments = vec![];
-		self.requested_pibd_segments.write().retain(|i| {
-			if i.request_time <= cutoff_time {
+		self.requested_pibd_segments.write().retain(|(i, queued)| {
+			if !queued && i.request_time <= cutoff_time {
 				debug!("Removing + retrying PIBD request after timeout: {:?}", i);
 				removed_segments.push((i.identifier.clone(), i.last_peer));
 				false
@@ -696,7 +700,7 @@ impl SyncState {
 		self.requested_pibd_segments
 			.read()
 			.iter()
-			.any(|i| &i.identifier == id)
+			.any(|(i, _)| &i.identifier == id)
 	}
 
 	/// Mark a requested PIBD segment as rejected for this peer.
@@ -774,7 +778,7 @@ impl SyncState {
 		self.requested_pibd_segments
 			.read()
 			.iter()
-			.filter(|req| req.last_peer == Some(peer_addr))
+			.filter(|(req, queued)| !queued && req.last_peer == Some(peer_addr))
 			.count()
 	}
 
@@ -1479,23 +1483,29 @@ mod tests {
 
 	#[test]
 	fn pibd_segment_request() {
-		let sync_state = SyncState::new();
+		let state = SyncState::new();
 		let id = SegmentTypeIdentifier::new(
 			SegmentType::Kernel,
 			SegmentIdentifier { height: 9, idx: 1 },
 		);
-		let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
+		let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
 		let archive_hash = Hash::from_vec(&[1; 32]);
 
-		sync_state.add_pibd_segment(&id, peer_addr, archive_hash);
+		state.add_pibd_segment(&id, peer, archive_hash);
 
-		assert_eq!(
-			sync_state
-				.pibd_segment_request(&id, peer_addr)
-				.map(|req| req.archive_hash),
-			Some(archive_hash)
-		);
-		assert!(sync_state.contains_pibd_segment(&id));
+		assert!(state
+			.claim_pibd_segment(&id, peer, Hash::default())
+			.is_none());
+		let request = state.claim_pibd_segment(&id, peer, archive_hash).unwrap();
+		assert_eq!(request.archive_hash, archive_hash);
+		assert!(state.contains_pibd_segment(&id));
+		assert!(state.claim_pibd_segment(&id, peer, archive_hash).is_none());
+		assert_eq!(state.pending_pibd_segments_from(peer), 0);
+		assert!(state.remove_stale_pibd_requests(0).is_empty());
+		state.remove_pibd_segment_for_archive(&id, peer, archive_hash);
+		assert!(!state.contains_pibd_segment(&id));
+		state.add_pibd_segment(&id, peer, archive_hash);
+		assert_eq!(state.remove_stale_pibd_requests(0), vec![(id, Some(peer))]);
 	}
 
 	#[test]

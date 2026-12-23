@@ -796,12 +796,18 @@ where
 						NetAdapterWorkerMessage::PIBDSegment(s) => {
 							let segment_id = s.segment.segment_id();
 							let peer_addr = s.peer_addr;
+							let archive_hash = s.archive_hash;
 							let res = catch_unwind(AssertUnwindSafe(|| {
 								sync_state.process_queued_pibd_segment(&chain, s)
 							}));
 							match res {
 								Ok(Ok(())) => {}
 								Ok(Err(e)) => {
+									sync_state.remove_pibd_segment_for_archive(
+										&segment_id,
+										peer_addr,
+										archive_hash,
+									);
 									error!(
 										"PIBD segment processing failed for {:?}: {}",
 										segment_id, e
@@ -870,9 +876,15 @@ where
 			);
 			return Ok(false);
 		}
-		let Some(request) = self
-			.sync_state
-			.pibd_segment_request(&segment_id, peer_info.addr.0)
+		let archive_hash = match segment {
+			PIBDSegment::Bitmap(hash, ..)
+			| PIBDSegment::Output(hash, ..)
+			| PIBDSegment::RangeProof(hash, ..)
+			| PIBDSegment::Kernel(hash, ..) => hash,
+		};
+		let Some(request) =
+			self.sync_state
+				.claim_pibd_segment(&segment_id, peer_info.addr.0, archive_hash)
 		else {
 			debug!(
 				"ignoring unsolicited PIBD segment {:?} from {}",
@@ -880,7 +892,6 @@ where
 			);
 			return Ok(true);
 		};
-		let archive_hash = request.archive_hash;
 		let received = Utc::now();
 		let response_ms = (received - request.request_time).num_milliseconds();
 		let queued = QueuedPIBDSegment {
@@ -896,11 +907,6 @@ where
 				if response_ms >= 0 {
 					peer_info.live_info.write().pibd_response = Some((response_ms, received));
 				}
-				self.sync_state.remove_pibd_segment_for_archive(
-					&segment_id,
-					peer_info.addr.0,
-					archive_hash,
-				);
 				Ok(true)
 			}
 			Err(mpsc::TrySendError::Full(NetAdapterWorkerMessage::PIBDSegment(queued))) => {

@@ -496,18 +496,33 @@ impl Peers {
 
 	/// Disconnect a peer without banning it.
 	pub fn disconnect_peer(&self, peer_addr: PeerAddr, reason: &str) -> Result<(), Error> {
+		self.disconnect_peer_inner(peer_addr, None, reason)
+	}
+
+	/// Disconnect only the selected connection.
+	pub fn disconnect_peer_if_current(&self, peer: &Arc<Peer>, reason: &str) -> Result<(), Error> {
+		self.disconnect_peer_inner(peer.info.addr, Some(peer), reason)
+	}
+
+	fn disconnect_peer_inner(
+		&self,
+		addr: PeerAddr,
+		expected: Option<&Arc<Peer>>,
+		reason: &str,
+	) -> Result<(), Error> {
 		let mut peers = self.peers.try_write_for(LOCK_TIMEOUT).ok_or_else(|| {
 			error!("disconnect_peer: failed to get peers lock");
 			Error::PeerException
 		})?;
-		match peers.remove(&peer_addr) {
-			Some(peer) => {
-				warn!("disconnecting peer {} ({})", peer_addr, reason);
-				peer.stop(reason);
-				Ok(())
-			}
-			None => Ok(()),
+		if peers
+			.get(&addr)
+			.is_some_and(|p| expected.is_none_or(|e| Arc::ptr_eq(p, e)))
+		{
+			let peer = peers.remove(&addr).unwrap();
+			warn!("disconnecting peer {} ({})", addr, reason);
+			peer.stop(reason);
 		}
+		Ok(())
 	}
 
 	/// Whether this peer has been blocked.

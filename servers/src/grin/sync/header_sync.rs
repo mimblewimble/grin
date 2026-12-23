@@ -18,9 +18,7 @@ use rand::seq::SliceRandom;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::chain::{
-	self, pihd_params, types::PIHDHeaderSegmentContainer, HeaderSyncMode, SyncState, SyncStatus,
-};
+use crate::chain::{self, pihd_params, HeaderSyncMode, SyncState, SyncStatus};
 use crate::common::types::Error;
 use crate::core::core::hash::Hash;
 use crate::core::core::SegmentIdentifier;
@@ -50,7 +48,6 @@ pub struct HeaderSync {
 	syncing_peer: Option<Arc<Peer>>,
 	stalling_ts: Option<DateTime<Utc>>,
 	pending_legacy: Option<LegacyHeaderRequest>,
-	pihd_failure_count: usize,
 	pihd_peer_failures: Vec<PIHDPeerFailure>,
 	pihd_stalling_ts: Option<DateTime<Utc>>,
 	pihd_disabled_until: Option<DateTime<Utc>>,
@@ -70,7 +67,6 @@ impl HeaderSync {
 			syncing_peer: None,
 			stalling_ts: None,
 			pending_legacy: None,
-			pihd_failure_count: 0,
 			pihd_peer_failures: vec![],
 			pihd_stalling_ts: None,
 			pihd_disabled_until: None,
@@ -97,9 +93,15 @@ impl HeaderSync {
 			.peers
 			.try_iter()
 			.map_err(|e| chain::Error::SyncError(format!("peer snapshot: {:?}", e)))?;
-		self.cleanup_pending_requests(sync_head);
+		let connected = peers
+			.clone()
+			.connected()
+			.into_iter()
+			.map(|p| p.info.addr)
+			.collect();
+		let retry = self.cleanup_pending_requests(sync_head, &connected, Utc::now());
 
-		if !self.header_sync_due(sync_head) {
+		if !self.header_sync_due(sync_head) && !retry {
 			return Ok(false);
 		}
 
@@ -188,83 +190,67 @@ impl HeaderSync {
 		Ok(true)
 	}
 
-	fn cleanup_pending_requests(&mut self, header_head: chain::Tip) {
-		let now = Utc::now();
-		let peers = self.peers.clone();
+	fn cleanup_pending_requests(
+		&mut self,
+		header_head: chain::Tip,
+		connected: &HashSet<PeerAddr>,
+		now: DateTime<Utc>,
+	) -> bool {
+		let mut retry = false;
 		if header_head.height > self.prev_header_sync.1 {
-			self.pihd_failure_count = 0;
+			self.pihd_stalling_ts = Some(now);
+		}
+		if self.pihd_active() {
+			self.pihd_stalling_ts.get_or_insert(now);
+		} else {
 			self.pihd_stalling_ts = None;
 		}
 
-		// Returns conditions to retain pihd segments.
-		let retain_pihd_segment_conditions =
-			|req: &PIHDHeaderSegmentContainer| -> (bool, bool, bool) {
-				let completed_height = p2p::pihd_header_segment_end_height(req.identifier)
-					.unwrap_or(u64::MAX)
-					.min(req.target_height);
-				let connected = peers.get_connected_peer(PeerAddr(req.peer_addr)).is_some();
-				let complete = header_head.height >= completed_height;
-				let timeout = now
-					> req.request_time
-						+ Duration::seconds(pihd_params::PIHD_HEADER_REQUEST_TIMEOUT_SECS);
-				(complete, connected, timeout)
-			};
-
 		let mut failed_peers = HashSet::new();
 		self.sync_state.retain_pihd_header_segments(|req| {
-			let (complete, connected, timeout) = retain_pihd_segment_conditions(req);
-			if !complete && !req.responded {
-				if connected && timeout {
-					failed_peers.insert(PeerAddr(req.peer_addr));
-				}
-				if !connected {
-					failed_peers.insert(PeerAddr(req.peer_addr));
-				}
+			let completed_height = p2p::pihd_header_segment_end_height(req.identifier)
+				.unwrap_or(u64::MAX)
+				.min(req.target_height);
+			let connected = connected.contains(&PeerAddr(req.peer_addr));
+			let complete = header_head.height >= completed_height;
+			let timeout = now
+				> req.request_time
+					+ Duration::seconds(pihd_params::PIHD_HEADER_REQUEST_TIMEOUT_SECS);
+			if !complete && !req.responded && (timeout || !connected) {
+				failed_peers.insert(PeerAddr(req.peer_addr));
 			}
 			!complete && (req.responded || (connected && !timeout))
 		});
-		let rejected_peers = self.sync_state.take_rejected_pihd_peers();
-		for peer_addr in rejected_peers {
+		for peer_addr in self.sync_state.take_rejected_pihd_peers() {
 			failed_peers.insert(PeerAddr(peer_addr));
 		}
 		if !failed_peers.is_empty() {
-			self.pihd_failure_count += failed_peers.len();
+			retry = true;
 			for peer_addr in failed_peers {
-				let failure_count = self.note_pihd_peer_failure(peer_addr, now);
+				if let Some(peer) = self.peers.get_connected_peer(peer_addr) {
+					let timeout = pihd_params::PIHD_HEADER_REQUEST_TIMEOUT_SECS * 1000;
+					peer.info.live_info.write().pihd_response = Some((timeout, now));
+				}
+				let failure_count =
+					record_pihd_peer_failure(&mut self.pihd_peer_failures, peer_addr, now);
 				if failure_count >= pihd_params::MAX_PEER_FAILURES_BEFORE_BLOCK {
 					self.block_pihd_peer(peer_addr);
 				}
 			}
-			if self.pihd_stalling_ts.is_none() {
-				self.pihd_stalling_ts = Some(now);
-			}
 		}
-		if self.pihd_failure_count > 0 {
-			let pihd_stalled = self
-				.pihd_stalling_ts
-				.map(|stalling_ts| {
-					now > stalling_ts + Duration::seconds(pihd_params::STALL_FALLBACK_SECS)
-				})
-				.unwrap_or(false);
-			if self.pihd_failure_count >= pihd_params::MAX_TIMED_OUT_SEGMENTS && pihd_stalled {
-				info!(
-					"sync: disabling PIHD for {} seconds after {} failed header segment request(s) and {} seconds without header progress",
-					pihd_params::DISABLE_SECS,
-					self.pihd_failure_count,
-					pihd_params::STALL_FALLBACK_SECS
-				);
-				if self.pihd_active() {
-					info!(
-							"sync: PIHD header sync aborted at height {}; failed {} header segment request(s), falling back to legacy header sync",
-							header_head.height,
-							self.pihd_failure_count
-						);
-				}
-				self.sync_state.clear_pihd_header_segments();
-				self.pihd_failure_count = 0;
-				self.pihd_stalling_ts = None;
-				self.pihd_disabled_until = Some(now + Duration::seconds(pihd_params::DISABLE_SECS));
-			}
+		if self
+			.pihd_stalling_ts
+			.is_some_and(|at| now > at + Duration::seconds(pihd_params::STALL_FALLBACK_SECS))
+		{
+			info!(
+				"sync: PIHD stalled at height {}, using legacy for {} seconds",
+				header_head.height,
+				pihd_params::DISABLE_SECS
+			);
+			self.sync_state.clear_pihd_header_segments();
+			self.pihd_stalling_ts = None;
+			self.pihd_disabled_until = Some(now + Duration::seconds(pihd_params::DISABLE_SECS));
+			retry = true;
 		}
 
 		if let Some(req) = &self.pending_legacy {
@@ -275,12 +261,10 @@ impl HeaderSync {
 					+ Duration::seconds(pihd_params::LEGACY_HEADER_REQUEST_TIMEOUT_SECS);
 			if complete || timed_out || !connected {
 				self.pending_legacy = None;
+				retry = true;
 			}
 		}
-	}
-
-	fn note_pihd_peer_failure(&mut self, peer_addr: PeerAddr, now: DateTime<Utc>) -> usize {
-		record_pihd_peer_failure(&mut self.pihd_peer_failures, peer_addr, now)
+		retry
 	}
 
 	fn block_pihd_peer(&self, peer_addr: PeerAddr) {
@@ -320,32 +304,20 @@ impl HeaderSync {
 			.any(|failure| failure.peer_addr == peer_addr && failure.cooldown_until > now)
 	}
 
-	fn pihd_enabled(&mut self) -> bool {
-		if let Some(disabled_until) = self.pihd_disabled_until {
-			if Utc::now() < disabled_until {
-				return false;
-			}
-			self.pihd_disabled_until = None;
-		}
-		true
+	fn pihd_enabled(&self) -> bool {
+		self.pihd_disabled_until
+			.is_none_or(|until| Utc::now() >= until)
 	}
 
 	fn pihd_active(&self) -> bool {
-		if self
-			.pihd_disabled_until
-			.map(|disabled_until| Utc::now() < disabled_until)
-			.unwrap_or(false)
-		{
-			return false;
-		}
-
-		matches!(
-			self.sync_state.status(),
-			SyncStatus::HeaderSync {
-				sync_mode: HeaderSyncMode::Pihd,
-				..
-			}
-		)
+		self.pihd_enabled()
+			&& matches!(
+				self.sync_state.status(),
+				SyncStatus::HeaderSync {
+					sync_mode: HeaderSyncMode::Pihd,
+					..
+				}
+			)
 	}
 
 	fn header_sync_due(&mut self, header_head: chain::Tip) -> bool {
@@ -880,6 +852,51 @@ mod test {
 		let later = now + Duration::seconds(pihd_params::PEER_FAILURE_WINDOW_SECS + 1);
 		assert!(pihd_peer_key(Some((1_000, now)), 0, true, true, later) < key(200, 0, true));
 		assert!(key(1_000, 0, false) < pihd_peer_key(Some((timeout, now)), 0, true, true, later));
+	}
+
+	#[test]
+	fn test_pihd_retry() {
+		with_header_sync(|sync| {
+			let state = sync.sync_state.clone();
+			let head = sync.chain.header_head().unwrap();
+			state.set_header_sync(head, HeaderSyncMode::Pihd, 4096, Difficulty::zero());
+			sync.prev_header_sync = (Utc::now() + Duration::seconds(10), head.height, head.height);
+			let id = SegmentIdentifier { height: 9, idx: 0 };
+			let peer = "127.0.0.1:13414".parse().unwrap();
+			state.request_pihd_header_segment(id, peer, 4096).unwrap();
+			assert!(!sync.header_sync_due(head));
+
+			assert!(sync.check_run(head).unwrap());
+			assert_eq!(state.pending_pihd_segments_count(), 0);
+
+			assert!(!sync.cleanup_pending_requests(head, &HashSet::new(), Utc::now()));
+			let connected = HashSet::from([PeerAddr(peer)]);
+			let request = state.request_pihd_header_segment(id, peer, 4096).unwrap();
+			let deadline = request.request_time
+				+ Duration::seconds(pihd_params::PIHD_HEADER_REQUEST_TIMEOUT_SECS);
+			let expired = deadline + Duration::seconds(1);
+			assert!(!sync.cleanup_pending_requests(head, &connected, deadline));
+			assert!(sync.cleanup_pending_requests(head, &connected, expired));
+			assert_eq!(state.pending_pihd_segments_count(), 0);
+			let fresh = state.request_pihd_header_segment(id, peer, 4096).unwrap();
+			assert!(!state.mark_pihd_header_segment_responded(&request));
+			state.mark_pihd_header_segment_responded(&fresh);
+			assert!(!sync.cleanup_pending_requests(head, &HashSet::new(), expired));
+			assert_eq!(state.pending_pihd_segments_count(), 1);
+			sync.pihd_peer_failures.clear();
+			let stalled = sync.pihd_stalling_ts.unwrap()
+				+ Duration::seconds(pihd_params::STALL_FALLBACK_SECS);
+			assert!(!sync.cleanup_pending_requests(head, &connected, stalled));
+			assert!(sync.cleanup_pending_requests(
+				head,
+				&connected,
+				stalled + Duration::seconds(1)
+			));
+			assert_eq!(state.pending_pihd_segments_count(), 0);
+			assert!(sync.pihd_peer_failures.is_empty());
+			let disabled_until = Some(stalled + Duration::seconds(1 + pihd_params::DISABLE_SECS));
+			assert_eq!(sync.pihd_disabled_until, disabled_until);
+		});
 	}
 
 	#[test]
