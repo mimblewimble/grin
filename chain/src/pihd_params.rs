@@ -28,8 +28,8 @@ pub const MAX_IN_FLIGHT_SEGMENTS_PER_PEER: usize = 8;
 /// Number of seconds before treating a PIHD header segment request as timed out.
 pub const PIHD_HEADER_REQUEST_TIMEOUT_SECS: i64 = 20;
 
-/// Number of seconds before treating a legacy header request as timed out.
-pub const LEGACY_HEADER_REQUEST_TIMEOUT_SECS: i64 = 10;
+/// Maximum lifetime of a legacy header request
+pub const LEGACY_HEADER_REQUEST_TIMEOUT_SECS: i64 = 30;
 
 /// Number of seconds PIHD is disabled after stalled header progress.
 pub const DISABLE_SECS: i64 = 120;

@@ -709,7 +709,19 @@ impl ChainAdapter for Peers {
 		headers: &[core::BlockHeader],
 		peer_info: &PeerInfo,
 	) -> Result<bool, chain::Error> {
-		if !self.adapter.headers_received(headers, peer_info)? {
+		self.headers_received_chunk(headers, 0, peer_info)
+	}
+
+	fn headers_received_chunk(
+		&self,
+		headers: &[core::BlockHeader],
+		remaining: u64,
+		peer_info: &PeerInfo,
+	) -> Result<bool, chain::Error> {
+		if !self
+			.adapter
+			.headers_received_chunk(headers, remaining, peer_info)?
+		{
 			// if the peer sent us a block header that's intrinsically bad
 			// they are either mistaken or malevolent, both of which require a ban
 			self.ban_peer(peer_info.addr, ReasonForBan::BadBlockHeader)

@@ -79,12 +79,15 @@ pub struct ChainResetHandler {
 
 impl ChainResetHandler {
 	pub fn reset_chain_head(&self, hash: Hash) -> Result<(), Error> {
+		let sync_state = w(&self.sync_state)?;
+		let mut requested_peer = sync_state.legacy_header_request();
 		let chain = w(&self.chain)?;
 		let header = chain.get_block_header(&hash)?;
 		chain.reset_chain_head(&header, true)?;
 
 		// Reset the sync status and clear out any sync error.
-		w(&self.sync_state)?.reset();
+		*requested_peer = None;
+		sync_state.reset();
 		Ok(())
 	}
 

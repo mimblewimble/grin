@@ -191,6 +191,14 @@ pub fn process_block_headers(
 	if headers.is_empty() {
 		return Ok(None);
 	}
+	for pair in headers.windows(2) {
+		if pair[0].height.checked_add(1) != Some(pair[1].height) {
+			return Err(Error::InvalidBlockHeight);
+		}
+		if pair[1].prev_hash != pair[0].hash() {
+			return Err(Error::InvalidRoot);
+		}
+	}
 	let last_header = headers.last().expect("last header");
 
 	let head = ctx.batch.header_head()?;

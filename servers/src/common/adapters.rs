@@ -327,27 +327,100 @@ where
 		bhs: &[BlockHeader],
 		peer_info: &PeerInfo,
 	) -> Result<bool, chain::Error> {
+		self.headers_received_chunk(bhs, 0, peer_info)
+	}
+
+	fn headers_received_chunk(
+		&self,
+		bhs: &[BlockHeader],
+		remaining: u64,
+		peer_info: &PeerInfo,
+	) -> Result<bool, chain::Error> {
 		info!(
 			"Received {} block headers from {}",
 			bhs.len(),
 			peer_info.addr
 		);
-
-		if bhs.is_empty() {
+		let mut pending = self.sync_state.legacy_header_request();
+		let Some(request) = pending
+			.as_mut()
+			.filter(|r| r.peer_addr == peer_info.addr.0 && !r.complete)
+		else {
+			return Ok(true);
+		};
+		let SyncStatus::HeaderSync {
+			sync_head,
+			sync_mode: HeaderSyncMode::Legacy,
+			..
+		} = self.sync_state.status()
+		else {
+			return Ok(true);
+		};
+		let Some(last) = bhs.last() else {
+			*pending = None;
 			return Ok(false);
+		};
+		// Ignore a first chunk that does not follow a requested locator.
+		if request.last_chunk.is_none() && !request.locator.contains(&bhs[0].prev_hash) {
+			return Ok(true);
 		}
-
-		// Read our sync_head if we are in header_sync.
-		// If not then we can ignore this batch of headers.
-		let sync_head = match self.sync_state.status() {
-			SyncStatus::HeaderSync { sync_head, .. } => sync_head,
-			_ => {
-				debug!("headers_received: ignoring as not in header_sync");
-				return Ok(true);
+		if let Some((previous, _)) = request.last_chunk {
+			if previous.height.checked_add(1) != Some(bhs[0].height)
+				|| bhs[0].prev_hash != previous.last_block_h
+			{
+				*pending = None;
+				return Ok(false);
+			}
+		}
+		let missing = match self
+			.chain()
+			.store()
+			.get_block_header_skip_proof(&last.hash())
+		{
+			Ok(_) => false,
+			Err(crate::store::Error::NotFoundErr(_)) => true,
+			Err(e) => {
+				*pending = None;
+				return Err(e.into());
 			}
 		};
-
-		self.process_header_batch(bhs, sync_head)
+		// Legacy header PoW has already been checked by the reader.
+		match self
+			.chain()
+			.sync_block_headers(bhs, sync_head, chain::Options::SYNC)
+		{
+			Ok(head) => {
+				if !missing
+					&& request.last_chunk.is_none()
+					&& head.is_none_or(|head| head == sync_head)
+				{
+					return Ok(true);
+				}
+				if let Some(head) = head {
+					self.sync_state.update_header_sync(sync_head, head);
+				}
+				request.new_headers |= missing;
+				request.complete = remaining == 0;
+				request.last_chunk = Some((last.into(), Utc::now()));
+				Ok(true)
+			}
+			Err(e) => {
+				debug!("Block headers refused by chain: {:?}", e);
+				let bad = e.is_bad_data();
+				if bad
+					|| !matches!(
+						e,
+						chain::Error::StoreErr(crate::store::Error::NotFoundErr(_), _)
+					) {
+					*pending = None;
+				}
+				if bad {
+					Ok(false)
+				} else {
+					Err(e)
+				}
+			}
+		}
 	}
 
 	fn locate_headers(&self, locator: &[Hash]) -> Result<Vec<BlockHeader>, chain::Error> {
@@ -950,32 +1023,6 @@ where
 		}
 		entry.1 += 1;
 		true
-	}
-
-	fn process_header_batch(
-		&self,
-		headers: &[BlockHeader],
-		sync_head: chain::Tip,
-	) -> Result<bool, chain::Error> {
-		match self
-			.chain()
-			.sync_block_headers(headers, sync_head, chain::Options::SYNC)
-		{
-			Ok(new_head) => {
-				if let Some(new_head) = new_head {
-					self.sync_state.update_header_sync(sync_head, new_head);
-				}
-				Ok(true)
-			}
-			Err(e) => {
-				debug!("Block headers refused by chain: {:?}", e);
-				if e.is_bad_data() {
-					Ok(false)
-				} else {
-					Err(e)
-				}
-			}
-		}
 	}
 
 	fn cache_pihd_header_segment(

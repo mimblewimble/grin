@@ -19,7 +19,7 @@ use chrono::Duration;
 use grin_core::core::{OutputIdentifier, Segment, SegmentType, TxKernel};
 use grin_util::secp::pedersen::RangeProof;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Weak;
 
 use crate::core::core::hash::{Hash, Hashed, ZERO_HASH};
@@ -30,7 +30,7 @@ use crate::core::pow::Difficulty;
 use crate::core::ser::{self, PMMRIndexHashable, Readable, Reader, Writeable, Writer};
 use crate::error::Error;
 use crate::txhashset::BitmapChunk;
-use crate::util::{RwLock, RwLockWriteGuard};
+use crate::util::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 
 bitflags! {
 /// Options for block validation
@@ -305,6 +305,24 @@ impl PIHDHeaderSegmentContainer {
 	}
 }
 
+/// Current legacy request and its accepted response chunks.
+pub struct LegacyHeaderRequest {
+	/// Selected peer.
+	pub peer_addr: SocketAddr,
+	/// Sync tip when the request was sent.
+	pub head: Tip,
+	/// Hashes sent with the request; a matching reply starts after one of them.
+	pub locator: Vec<Hash>,
+	/// Request time for peer-specific wait accounting.
+	pub requested_at: DateTime<Utc>,
+	/// Last accepted chunk and its arrival time.
+	pub last_chunk: Option<(Tip, DateTime<Utc>)>,
+	/// Whether the final chunk has been accepted.
+	pub complete: bool,
+	/// Accepted headers absent before validation, including partial responses.
+	pub new_headers: bool,
+}
+
 /// Current sync state. Encapsulates the current SyncStatus.
 pub struct SyncState {
 	current: RwLock<SyncStatus>,
@@ -322,6 +340,8 @@ pub struct SyncState {
 	requested_pihd_header_segments: RwLock<Vec<PIHDHeaderSegmentContainer>>,
 	rejected_pihd_peers: RwLock<Vec<SocketAddr>>,
 	pihd_header_cache_generation: AtomicU64,
+	legacy_header_request: Mutex<Option<LegacyHeaderRequest>>,
+	header_sync_reset: AtomicBool,
 }
 
 impl Default for SyncState {
@@ -342,13 +362,26 @@ impl SyncState {
 			requested_pihd_header_segments: RwLock::new(vec![]),
 			rejected_pihd_peers: RwLock::new(vec![]),
 			pihd_header_cache_generation: AtomicU64::new(0),
+			legacy_header_request: Mutex::new(None),
+			header_sync_reset: AtomicBool::new(false),
 		}
 	}
 
 	/// Reset sync status to NoSync.
 	pub fn reset(&self) {
+		self.header_sync_reset.store(true, Ordering::Release);
 		self.clear_sync_error();
 		self.update(SyncStatus::NoSync);
+	}
+
+	/// Serialize the current legacy request and its response
+	pub fn legacy_header_request(&self) -> MutexGuard<'_, Option<LegacyHeaderRequest>> {
+		self.legacy_header_request.lock()
+	}
+
+	/// Observe an explicit reset even if a later status update overtook NoSync
+	pub fn take_header_sync_reset(&self) -> bool {
+		self.header_sync_reset.swap(false, Ordering::AcqRel)
 	}
 
 	/// Whether the current state matches any active syncing operation.

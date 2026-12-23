@@ -775,6 +775,16 @@ pub trait ChainAdapter: Sync + Send {
 		peer_info: &PeerInfo,
 	) -> Result<bool, chain::Error>;
 
+	/// Receive a decoded chunk, preserving the end of the wire response
+	fn headers_received_chunk(
+		&self,
+		bh: &[core::BlockHeader],
+		_remaining: u64,
+		peer_info: &PeerInfo,
+	) -> Result<bool, chain::Error> {
+		self.headers_received(bh, peer_info)
+	}
+
 	/// Finds a list of block headers based on the provided locator. Tries to
 	/// identify the common chain and gets the headers that follow it
 	/// immediately.

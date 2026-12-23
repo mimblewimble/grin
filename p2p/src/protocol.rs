@@ -223,7 +223,7 @@ impl MessageHandler for Protocol {
 			}
 
 			Message::Headers(data) => {
-				adapter.headers_received(&data.headers, &self.peer_info)?;
+				adapter.headers_received_chunk(&data.headers, data.remaining, &self.peer_info)?;
 				Consumed::None
 			}
 
