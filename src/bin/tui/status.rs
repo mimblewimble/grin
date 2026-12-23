@@ -20,6 +20,7 @@ use cursive::traits::Nameable;
 use cursive::view::View;
 use cursive::views::{LinearLayout, ResizedView, TextView};
 use cursive::Cursive;
+use humansize::{file_size_opts::CONVENTIONAL, FileSize};
 use std::borrow::Cow;
 
 use crate::tui::constants::VIEW_BASIC_STATUS;
@@ -46,18 +47,18 @@ impl TUIStatusView {
 				highest_height,
 				..
 			} => {
-				let percent = if highest_height == 0 {
-					0
+				let progress = if highest_height == 0 {
+					"target height unknown".to_owned()
 				} else {
-					sync_head.height * 100 / highest_height
+					format!("{}%", sync_head.height * 100 / highest_height)
 				};
 				let sync_mode = match sync_mode {
 					HeaderSyncMode::Legacy => "Legacy",
 					HeaderSyncMode::Pihd => "PIHD",
 				};
 				Cow::Owned(format!(
-					"Sync step 1/7: Downloading headers ({}) - {}%",
-					sync_mode, percent
+					"Sync step 1/7: Downloading headers ({}) - {}",
+					sync_mode, progress
 				))
 			}
 			SyncStatus::TxHashsetPibd {
@@ -188,6 +189,11 @@ impl TUIStatusView {
 				)
 				.child(
 					LinearLayout::new(Orientation::Horizontal)
+						.child(TextView::new("Upload / Download:            "))
+						.child(TextView::new("0 B/s / 0 B/s").with_name("basic_bandwidth")),
+				)
+				.child(
+					LinearLayout::new(Orientation::Horizontal)
 						.child(TextView::new("Current Status:               "))
 						.child(TextView::new("Starting").with_name("basic_current_status")),
 				)
@@ -301,6 +307,19 @@ impl TUIStatusListener for TUIStatusView {
 		c.call_on_name("basic_uptime", |t: &mut TextView| {
 			t.set_content(stats.uptime_format());
 		});
+		c.call_on_name("basic_bandwidth", |t: &mut TextView| {
+			let (mut sent, mut received) = (0, 0);
+			for peer in &stats.peer_stats {
+				sent += peer.sent_bytes_per_sec;
+				received += peer.received_bytes_per_sec;
+			}
+			let rate = |bytes: u64| {
+				bytes
+					.file_size(CONVENTIONAL)
+					.unwrap_or_else(|_| "-".to_string())
+			};
+			t.set_content(format!("{}/s / {}/s", rate(sent), rate(received)));
+		});
 		c.call_on_name("basic_current_status", |t: &mut TextView| {
 			t.set_content(basic_status);
 		});
@@ -369,4 +388,16 @@ fn test_status_txhashset_rproofs() {
 	};
 	let basic_status = TUIStatusView::update_sync_status(status);
 	assert!(basic_status.contains("64%"), "{}", basic_status);
+}
+
+#[test]
+fn test_unknown_header_target() {
+	let head = crate::chain::Tip::default();
+	let status = SyncStatus::HeaderSync {
+		sync_head: head,
+		sync_mode: HeaderSyncMode::Pihd,
+		highest_height: 0,
+		highest_diff: head.total_difficulty,
+	};
+	assert!(TUIStatusView::update_sync_status(status).ends_with("target height unknown"));
 }

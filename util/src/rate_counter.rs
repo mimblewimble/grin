@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::VecDeque;
 use std::convert::TryInto;
 /// Utility to track the rate of data transfers
 use std::time::SystemTime;
@@ -19,29 +20,7 @@ use std::time::SystemTime;
 struct Entry {
 	bytes: u64,
 	timestamp: u64,
-}
-
-impl Entry {
-	fn new(bytes: u64) -> Entry {
-		Entry {
-			bytes,
-			timestamp: millis_since_epoch(),
-		}
-	}
-
-	// Create new "quiet" entry with zero timestamp.
-	// This will count toward total bytes but will not affect the "msg rate".
-	fn new_quiet(bytes: u64) -> Entry {
-		Entry {
-			bytes,
-			timestamp: 0,
-		}
-	}
-
-	// We want to filter out "quiet" entries when calculating the "msg rate".
-	fn is_quiet(&self) -> bool {
-		self.timestamp == 0
-	}
+	quiet: bool,
 }
 
 /// A rate counter tracks the number of transfers, the amount of data
@@ -50,7 +29,7 @@ impl Entry {
 /// proactively, instead it only does so lazily. As a result, produced
 /// rates are worst-case estimates.
 pub struct RateCounter {
-	last_min_entries: Vec<Entry>,
+	last_min_entries: VecDeque<Entry>,
 }
 
 impl Default for RateCounter {
@@ -63,54 +42,59 @@ impl RateCounter {
 	/// Instantiate a new rate counter
 	pub fn new() -> RateCounter {
 		RateCounter {
-			last_min_entries: vec![],
+			last_min_entries: VecDeque::new(),
 		}
 	}
 
 	/// Increments number of bytes transferred, updating counts and rates.
 	pub fn inc(&mut self, bytes: u64) {
-		self.last_min_entries.push(Entry::new(bytes));
-		self.truncate();
+		self.record(bytes, false);
 	}
 
-	/// Increments number of bytes without updating the count or rate.
-	/// We filter out 0 last_min_times when calculating rate.
-	/// Used during txhashset.zip download to track bytes downloaded
-	/// without treating a peer as abusive (too high a rate of download).
+	/// Count bytes without counting a message or delaying the next send
 	pub fn inc_quiet(&mut self, bytes: u64) {
-		self.last_min_entries.push(Entry::new_quiet(bytes));
-		self.truncate();
+		self.record(bytes, true);
 	}
 
-	fn truncate(&mut self) {
-		let now_millis = millis_since_epoch();
-		while !self.last_min_entries.is_empty()
-			&& self.last_min_entries[0].timestamp + 60000 < now_millis
+	fn record(&mut self, bytes: u64, quiet: bool) {
+		let timestamp = millis_since_epoch();
+		self.last_min_entries.push_back(Entry {
+			bytes,
+			timestamp,
+			quiet,
+		});
+		while self
+			.last_min_entries
+			.front()
+			.is_some_and(|entry| entry.timestamp + 60_000 < timestamp)
 		{
-			self.last_min_entries.remove(0);
+			self.last_min_entries.pop_front();
 		}
 	}
 
 	/// Number of bytes counted in the last minute.
 	/// Includes "quiet" byte increments.
 	pub fn bytes_per_min(&self) -> u64 {
-		self.last_min_entries.iter().map(|x| x.bytes).sum()
+		let cutoff = millis_since_epoch().saturating_sub(60_000);
+		self.last_min_entries
+			.iter()
+			.skip_while(|entry| entry.timestamp < cutoff)
+			.map(|entry| entry.bytes)
+			.sum()
 	}
 
 	/// Count of increases in the last minute.
 	/// Excludes "quiet" byte increments.
 	pub fn count_per_min(&self) -> u64 {
-		self.last_min_entries
-			.iter()
-			.filter(|x| !x.is_quiet())
-			.count() as u64
+		self.last_min_entries.iter().filter(|x| !x.quiet).count() as u64
 	}
 
 	/// Elapsed time in ms since the last entry.
 	/// We use this to rate limit when sending.
 	pub fn elapsed_since_last_msg(&self) -> Option<u64> {
 		self.last_min_entries
-			.last()
+			.back()
+			.filter(|entry| !entry.quiet)
 			.map(|x| millis_since_epoch().saturating_sub(x.timestamp))
 	}
 }
@@ -122,4 +106,18 @@ fn millis_since_epoch() -> u64 {
 		.duration_since(SystemTime::UNIX_EPOCH)
 		.map(|since_epoch| since_epoch.as_millis().try_into().unwrap_or(0))
 		.unwrap_or(0)
+}
+
+#[test]
+fn quiet_bytes_expire_independently() {
+	let mut counter = RateCounter::new();
+	counter.inc(100);
+	counter.inc_quiet(20);
+	assert_eq!(counter.count_per_min(), 1);
+	counter.last_min_entries[0].timestamp -= 60_001;
+	assert_eq!(counter.bytes_per_min(), 20);
+	counter.inc_quiet(30);
+	assert_eq!(counter.bytes_per_min(), 50);
+	assert_eq!(counter.count_per_min(), 0);
+	assert_eq!(counter.elapsed_since_last_msg(), None);
 }
