@@ -107,7 +107,7 @@ pub fn process_block(
 	validate_pow_only(&b.header, ctx)?;
 
 	// Get previous header from the db.
-	let prev = prev_header_store(&b.header, &mut ctx.batch)?;
+	let prev = ctx.batch.get_previous_header(&b.header)?;
 
 	// Process the header for the block.
 	// Note: We still want to process the full block if we have seen this header before
@@ -206,8 +206,11 @@ pub fn process_block_headers(
 	// Validate each header in the chunk and add to our db.
 	// Note: This batch may be rolled back later if the MMR does not validate successfully.
 	// Note: This batch may later be committed even if the MMR itself is rollbacked.
+	let mut history = std::collections::VecDeque::new();
+	let mut previous = None;
 	for header in headers {
-		validate_header(header, ctx)?;
+		validate_header(header, ctx, Some(&mut history), previous)?;
+		previous = Some(header);
 		add_block_header(header, &mut ctx.batch)?;
 	}
 
@@ -215,7 +218,20 @@ pub fn process_block_headers(
 
 	// Now apply this entire chunk of headers to the header MMR.
 	txhashset::header_extending(ctx.header_pmmr, &mut ctx.batch, |ext, batch| {
-		rewind_and_apply_header_fork(last_header, ext, batch, ctx_specific_validation)?;
+		let first = &headers[0];
+		if ext.head().height.checked_add(1) == Some(first.height)
+			&& first.prev_hash == ext.head().last_block_h
+		{
+			let parent = batch.get_previous_header(first)?;
+			ext.rewind(&parent)?;
+			for header in headers {
+				(ctx_specific_validation)(header)?;
+				ext.validate_root(header)?;
+				ext.apply_header(header)?;
+			}
+		} else {
+			rewind_and_apply_header_fork(last_header, ext, batch, ctx_specific_validation)?;
+		}
 
 		// If previous sync_head is not on the "current" chain then
 		// these headers are on an alternative fork to sync_head.
@@ -268,7 +284,7 @@ pub fn process_block_header(header: &BlockHeader, ctx: &mut BlockContext<'_>) ->
 	}
 
 	// We want to validate this individual header before applying it to our header PMMR.
-	validate_header(header, ctx)?;
+	validate_header(header, ctx, None, None)?;
 
 	let ctx_specific_validation = &ctx.header_allowed;
 
@@ -329,16 +345,6 @@ fn check_known_store(
 	}
 }
 
-// Find the previous header from the store.
-// Return an Orphan error if we cannot find the previous header.
-fn prev_header_store(
-	header: &BlockHeader,
-	batch: &mut store::Batch<'_>,
-) -> Result<BlockHeader, Error> {
-	let prev = batch.get_previous_header(header)?;
-	Ok(prev)
-}
-
 /// Apply any "header_invalidated" (aka denylist) rules provided as part of the context.
 fn validate_header_ctx(header: &BlockHeader, ctx: &mut BlockContext<'_>) -> Result<(), Error> {
 	// Apply any custom header validation rules via the context.
@@ -373,12 +379,24 @@ pub fn validate_header_denylist(header: &BlockHeader, denylist: &[Hash]) -> Resu
 /// First level of block validation that only needs to act on the block header
 /// to make it as cheap as possible. The different validations are also
 /// arranged by order of cost to have as little DoS surface as possible.
-fn validate_header(header: &BlockHeader, ctx: &mut BlockContext<'_>) -> Result<(), Error> {
+fn validate_header(
+	header: &BlockHeader,
+	ctx: &mut BlockContext<'_>,
+	window: Option<&mut std::collections::VecDeque<consensus::HeaderDifficultyInfo>>,
+	previous: Option<&BlockHeader>,
+) -> Result<(), Error> {
 	// Apply any ctx specific header validation (denylist) rules.
 	validate_header_ctx(header, ctx)?;
 
 	// First I/O cost, delayed as late as possible.
-	let prev = prev_header_store(header, &mut ctx.batch)?;
+	let stored;
+	let prev = match previous {
+		Some(prev) => prev,
+		None => {
+			stored = ctx.batch.get_previous_header(header)?;
+			&stored
+		}
+	};
 
 	// This header height must increase the height from the previous header by exactly 1.
 	if header.height != prev.height + 1 {
@@ -425,7 +443,15 @@ fn validate_header(header: &BlockHeader, ctx: &mut BlockContext<'_>) -> Result<(
 	if !ctx.opts.contains(Options::SKIP_POW) {
 		// Quick check of this header in isolation. No point proceeding if this fails.
 		// We can do this without needing to iterate over previous headers.
-		validate_pow_only(header, ctx)?;
+		if ctx.opts.contains(Options::POW_VERIFIED_ON_READ)
+			&& std::ptr::fn_addr_eq(ctx.pow_verifier, pow::verify_size as fn(&BlockHeader) -> _)
+		{
+			if !header.pow.is_primary() && !header.pow.is_secondary() {
+				return Err(Error::LowEdgebits);
+			}
+		} else {
+			validate_pow_only(header, ctx)?;
+		}
 
 		if header.total_difficulty() <= prev.total_difficulty() {
 			return Err(Error::DifficultyTooLow);
@@ -440,9 +466,21 @@ fn validate_header(header: &BlockHeader, ctx: &mut BlockContext<'_>) -> Result<(
 		// explicit check to ensure total_difficulty has increased by exactly
 		// the _network_ difficulty of the previous block
 		// (during testnet1 we use _block_ difficulty here)
-		let child_batch = ctx.batch.child()?;
-		let diff_iter = store::DifficultyIter::from_batch(prev.hash(), child_batch);
-		let next_header_info = consensus::next_difficulty(header.height, diff_iter);
+		let mut window = window.filter(|_| header.version < HeaderVersion(5));
+		let max = consensus::DMA_WINDOW as usize + 1;
+		let next_header_info = if let Some(w) = window.as_deref_mut() {
+			if w.is_empty() {
+				w.extend(
+					store::DifficultyIter::from_writer(prev.hash(), &mut ctx.batch)?.take(max),
+				);
+			}
+			consensus::next_difficulty(header.height, w.iter().cloned())
+		} else {
+			consensus::next_difficulty(
+				header.height,
+				store::DifficultyIter::from_writer(prev.hash(), &mut ctx.batch)?,
+			)
+		};
 		if target_difficulty != next_header_info.difficulty {
 			info!(
 				"validate_header: header target difficulty {} != {}",
@@ -460,6 +498,21 @@ fn validate_header(header: &BlockHeader, ctx: &mut BlockContext<'_>) -> Result<(
 				header.pow.secondary_scaling, next_header_info.secondary_scaling
 			);
 			return Err(Error::InvalidScaling);
+		}
+		if let Some(w) = window {
+			if w.len() == max {
+				w.pop_back();
+			} else if w.len() as u64 != header.height {
+				w.clear();
+				return Ok(());
+			}
+			w.push_front(consensus::HeaderDifficultyInfo::new(
+				Some(header.hash()),
+				header.timestamp.timestamp() as u64,
+				target_difficulty,
+				header.pow.secondary_scaling,
+				header.pow.is_secondary(),
+			));
 		}
 	}
 

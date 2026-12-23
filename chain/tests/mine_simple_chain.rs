@@ -38,7 +38,9 @@ use std::sync::Arc;
 
 mod chain_test_helper;
 
-use self::chain_test_helper::{clean_output_dir, init_chain, mine_chain};
+use self::chain_test_helper::{
+	clean_output_dir, genesis_block, init_chain, mine_chain, mine_some_on_top,
+};
 
 /// Adapter to retrieve last status
 pub struct StatusAdapter {
@@ -402,6 +404,49 @@ fn mine_reorg() {
 
 	// Cleanup chain directory
 	clean_output_dir(DIR_NAME);
+}
+
+#[test]
+fn test_difficulty_fork_and_rollback() {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	let dir = tempfile::tempdir().unwrap();
+	let key = || ExtKeychain::from_random_seed(false).unwrap();
+	let genesis = genesis_block(&key());
+	let make = |sub: &str| init_chain(dir.path().join(sub).to_str().unwrap(), genesis.clone());
+	let mine = |name: &str, n: u64| {
+		let mut src = make(name);
+		mine_some_on_top(&mut src, n + 1, &key());
+		(1..=n)
+			.map(|height| src.get_header_by_height(height).unwrap())
+			.collect::<Vec<_>>()
+	};
+	let a = mine("a", 8);
+	let b = mine("b", 6);
+	let c = make("dest");
+	let sync = |hs: &[_]| c.sync_block_headers(hs, c.header_head().unwrap(), Options::SYNC);
+	sync(&a[..4]).unwrap();
+	let tip = c.header_head().unwrap();
+	let mut bad = b.clone();
+	bad[5].pow.total_difficulty = b[5].total_difficulty() + Difficulty::from_num(1);
+	let target = bad[5].total_difficulty() - bad[4].total_difficulty();
+	pow::pow_size(
+		&mut bad[5],
+		target,
+		global::proofsize(),
+		global::min_edge_bits(),
+	)
+	.unwrap();
+	assert_eq!(sync(&bad), Err(chain::Error::WrongTotalDifficulty));
+	assert_eq!(c.header_head().unwrap(), tip);
+	assert!(c.get_block_header(&b[0].hash()).is_err());
+	assert_eq!(c.get_header_by_height(2).unwrap().hash(), a[1].hash());
+	sync(&b).unwrap();
+	assert_eq!(c.header_head().unwrap().last_block_h, b[5].hash());
+	assert_eq!(c.get_header_by_height(2).unwrap().hash(), b[1].hash());
+	sync(&a[4..]).unwrap();
+	assert_eq!(c.header_head().unwrap().last_block_h, a[7].hash());
+	assert_eq!(c.get_header_by_height(2).unwrap().hash(), a[1].hash());
+	assert_eq!(c.head().unwrap().height, 0);
 }
 
 #[test]

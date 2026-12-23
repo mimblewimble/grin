@@ -750,7 +750,7 @@ mod test {
 		}
 	}
 
-	fn with_header_sync(f: impl FnOnce(&mut HeaderSync)) {
+	fn with_header_sync<T>(f: impl FnOnce(&mut HeaderSync) -> T) -> T {
 		global::init_global_chain_type(global::ChainTypes::AutomatedTesting);
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let tmp = tempfile::tempdir().unwrap();
@@ -779,9 +779,11 @@ mod test {
 
 	#[test]
 	fn test_header_responses() {
-		use crate::chain::{store::DifficultyIter, Options};
+		use super::super::state_sync::pibd_candidates;
+		use crate::chain::{pibd_params, store::DifficultyIter, Options};
 		use crate::common::adapters::{NetToChainAdapter, PoolToChainAdapter, PoolToNetAdapter};
 		use crate::core::consensus;
+		use crate::core::core::pmmr::segment::{Segment, SegmentType, SegmentTypeIdentifier};
 		use crate::core::core::{hash::Hashed, BlockHeader};
 		use crate::p2p::{
 			types::{Direction, PeerInfo, PeerLiveInfo},
@@ -789,7 +791,7 @@ mod test {
 		};
 		use crate::util::RwLock;
 		use std::slice;
-		with_header_sync(|sync| {
+		let (adapter, state, sender) = with_header_sync(|sync| {
 			let chain = sync.chain.clone();
 			let state = sync.sync_state.clone();
 			let genesis = chain.genesis();
@@ -978,29 +980,57 @@ mod test {
 			state.update(SyncStatus::NoSync);
 			state.set_header_sync(genesis_tip, HeaderSyncMode::Pihd, 2, work);
 			let id = SegmentIdentifier { height: 9, idx: 0 };
-			state
-				.request_pihd_header_segment(id, sender.addr.0, 2)
-				.unwrap();
-			sender.update(1, work);
-			adapter
-				.receive_header_segment(id, &headers[..1], &sender)
-				.unwrap();
-			assert!(state
-				.pihd_header_segment_request(id, sender.addr.0)
-				.is_none());
+			let receive = |height, segment: &[BlockHeader]| {
+				state
+					.request_pihd_header_segment(id, sender.addr.0, 2)
+					.unwrap();
+				sender.update(height, work);
+				adapter
+					.receive_header_segment(id, segment, &sender)
+					.unwrap();
+				let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+				while state.pending_pihd_segments_count() != 0 {
+					assert!(std::time::Instant::now() < deadline);
+					std::thread::sleep(std::time::Duration::from_millis(5));
+				}
+			};
+			receive(1, &headers[..1]);
 			assert_eq!(state.take_rejected_pihd_peers(), vec![sender.addr.0]);
-			state
-				.request_pihd_header_segment(id, sender.addr.0, 2)
-				.unwrap();
-			sender.update(512, work);
-			adapter
-				.receive_header_segment(id, &headers, &sender)
-				.unwrap();
-			assert_eq!(state.pending_pihd_segments_count(), 0);
+
+			let mut orphan = headers.clone();
+			orphan[0].prev_hash = Hash::default();
+			receive(512, &orphan);
+			assert_eq!(state.take_rejected_pihd_peers(), vec![sender.addr.0]);
+
+			receive(512, &headers);
 			assert!(
 				matches!(state.status(), SyncStatus::HeaderSync { sync_head, .. } if sync_head == head)
 			);
+
+			// Use more bitmap segments than fit in the request window
+			header.output_mmr_size = crate::core::core::pmmr::insertion_to_pmmr_index(1 << 23);
+			let de = chain.desegmenter(&header).unwrap();
+			let mut de = de.write();
+			let d = de.as_mut().unwrap();
+			let bitmap = pibd_candidates(d, &state, 0).pop().unwrap();
+			state.add_pibd_segment(&bitmap, sender.addr.0, header.hash());
+			let candidates = pibd_candidates(d, &state, 1);
+			assert_eq!(candidates.len(), pibd_params::SEGMENT_REQUEST_COUNT);
+			assert!(!candidates.contains(&bitmap));
+			state.remove_pibd_segment(&bitmap);
+			(adapter, state, sender)
 		});
+
+		// The worker must release the request even when the chain is gone
+		let segment: Segment<_> =
+			crate::core::ser::deserialize_default(&mut std::io::repeat(0)).unwrap();
+		let id = SegmentTypeIdentifier::new(SegmentType::Kernel, segment.identifier());
+		state.add_pibd_segment(&id, sender.addr.0, Hash::default());
+		assert!(adapter
+			.receive_kernel_segment(Hash::default(), segment, &sender)
+			.unwrap());
+		adapter.stop_worker();
+		assert!(!state.contains_pibd_segment(&id));
 	}
 
 	#[test]

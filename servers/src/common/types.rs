@@ -440,7 +440,13 @@ pub enum ServerInitStatus {
 }
 
 /// Network adapter worker message.
+// Avoid a heap allocation for each PIBD segment
+#[allow(clippy::large_enum_variant)]
 pub enum NetAdapterWorkerMessage {
+	/// Stop after the current queue drains
+	Stop(std::sync::mpsc::Sender<()>),
+	/// Process cached PIHD segments
+	PIHDReady,
 	/// Received PIBD segment.
 	PIBDSegment(QueuedPIBDSegment),
 }
