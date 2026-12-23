@@ -165,13 +165,13 @@ fn monitor_peers(
 				let interval = Utc::now().timestamp() - x.last_banned;
 				// Unban peer
 				if interval >= config.ban_window() {
-					if let Err(e) = peers.unban_peer(x.addr) {
-						error!("failed to unban peer {}: {:?}", x.addr, e);
+					match peers.unban_peer(x.addr) {
+						Ok(_) => debug!(
+							"monitor_peers: unbanned {} after {} seconds",
+							x.addr, interval
+						),
+						Err(e) => error!("failed to unban peer {}: {:?}", x.addr, e),
 					}
-					debug!(
-						"monitor_peers: unbanned {} after {} seconds",
-						x.addr, interval
-					);
 				} else {
 					banned_count += 1;
 				}

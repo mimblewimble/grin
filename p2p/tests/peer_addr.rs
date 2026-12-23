@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use chrono::Utc;
 use grin_core::global;
@@ -22,6 +23,7 @@ use tempfile::tempdir;
 
 use crate::p2p::store::PeerStore;
 use crate::p2p::types::PeerAddr;
+use crate::p2p::State;
 
 // Test the behavior of a hashmap of peers keyed by peer_addr.
 #[test]
@@ -104,22 +106,44 @@ fn test_peer_addr_hashing() {
 	assert_eq!(public_addr.as_key(), mapped_public_addr.as_key());
 }
 
-fn store_banned_peer(addr: PeerAddr) -> PeerStore {
-	let dir = tempdir().unwrap();
-	let store = PeerStore::new(dir.path().to_str().unwrap()).unwrap();
-	let peer = p2p::PeerData {
+fn peer_data(addr: PeerAddr, flags: State) -> p2p::PeerData {
+	p2p::PeerData {
 		addr,
 		capabilities: p2p::Capabilities::UNKNOWN,
 		user_agent: "".to_string(),
-		flags: p2p::State::Banned,
+		flags,
 		last_banned: Utc::now().timestamp(),
 		ban_reason: p2p::ReasonForBan::ManualBan,
 		last_connected: 0,
 		last_attempt: 0,
-	};
+	}
+}
 
-	store.save_peer(&peer).unwrap();
+fn store_banned_peer(addr: PeerAddr) -> PeerStore {
+	let dir = tempdir().unwrap();
+	let store = PeerStore::new(dir.path().to_str().unwrap()).unwrap();
+	store.save_peer(&peer_data(addr, State::Banned)).unwrap();
 	store
+}
+
+/// Open peers from a DB with records stored under the provided raw keys.
+fn open_peers(records: &[(&str, &str, State)]) -> p2p::Peers {
+	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+	let dir = tempdir().unwrap();
+	let root = dir.path().to_str().unwrap();
+	let db =
+		grin_store::Store::new(root, Some("peer"), Some("peers"), vec![b'P'], None, None).unwrap();
+	let mut batch = db.batch().unwrap();
+	for (key, addr, flags) in records {
+		let peer = peer_data(PeerAddr(addr.parse().unwrap()), *flags);
+		batch.put_ser(Some(b'P'), key.as_bytes(), &peer).unwrap();
+	}
+	batch.put(Some(b'P'), b"1.1.1.1", b"corrupted").unwrap();
+	batch.commit().unwrap();
+
+	let store = PeerStore::new(root).unwrap();
+	let adapter = Arc::new(p2p::DummyAdapter {});
+	p2p::Peers::new(store, adapter, p2p::P2PConfig::default())
 }
 
 #[test]
@@ -162,4 +186,51 @@ fn test_peer_store_public_ip_key() {
 
 	store.unban_peer(addr).unwrap();
 	assert!(store.exists_peer(addr).unwrap().0);
+}
+
+#[test]
+fn test_unban_peer_legacy_mapped_key() {
+	let peers = open_peers(&[
+		("::ffff:8.8.8.8", "[::ffff:8.8.8.8]:3414", State::Banned),
+		("::ffff:10.0.0.2", "[::ffff:10.0.0.2]:3414", State::Banned),
+		// Private peer stored by ip only.
+		("10.0.0.3", "10.0.0.3:3414", State::Banned),
+	]);
+
+	let banned = peers.all_peer_data();
+	assert_eq!(banned.len(), 3);
+	for peer in banned {
+		peers.unban_peer(peer.addr).unwrap();
+	}
+	// Private peers are removed on unban.
+	let left = peers.all_peer_data();
+	assert_eq!(left.len(), 1);
+	assert_eq!(left[0].addr.as_key(), "8.8.8.8");
+	assert_eq!(left[0].flags, State::Healthy);
+}
+
+#[test]
+fn test_legacy_mapped_key_keeps_current_peer() {
+	let peers = open_peers(&[
+		("::ffff:8.8.8.8", "[::ffff:8.8.8.8]:1000", State::Defunct),
+		("8.8.8.8", "8.8.8.8:3414", State::Healthy),
+	]);
+
+	// Expired legacy record must not take the current one with it.
+	peers.remove_expired();
+	let left = peers.all_peer_data();
+	assert_eq!(left.len(), 1);
+	assert_eq!(left[0].flags, State::Healthy);
+}
+
+#[test]
+fn test_unban_peer_errors() {
+	let peers = open_peers(&[("8.8.8.8", "8.8.8.8:3414", State::Healthy)]);
+	let unban = |ip: &str| peers.unban_peer(PeerAddr::from_ip(ip.parse().unwrap()));
+
+	use grin_store::Error::{NotFoundErr, SerErr};
+	use p2p::Error::{PeerNotBanned, Store};
+	assert!(matches!(unban("8.8.8.8"), Err(PeerNotBanned)));
+	assert!(matches!(unban("9.9.9.9"), Err(Store(NotFoundErr(_)))));
+	assert!(matches!(unban("1.1.1.1"), Err(Store(SerErr(_)))));
 }
