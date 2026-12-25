@@ -154,7 +154,7 @@ impl Router {
 
 	fn find(&self, parent: NodeId, key: u64) -> Option<NodeId> {
 		let node = self.node(parent);
-		node.children
+		node.children[..node.children_count]
 			.iter()
 			.find(|&id| {
 				let node_key = self.node(*id).key;
