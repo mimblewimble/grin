@@ -154,7 +154,7 @@ impl Router {
 
 	fn find(&self, parent: NodeId, key: u64) -> Option<NodeId> {
 		let node = self.node(parent);
-		node.children
+		node.children[..node.children_count]
 			.iter()
 			.find(|&id| {
 				let node_key = self.node(*id).key;
@@ -384,6 +384,11 @@ mod tests {
 		};
 
 		assert_eq!(call_handler("/v1/users"), 101);
+		assert!(routes.get("//v1/users").is_err());
+		assert!(matches!(
+			routes.get("/v1/users/"),
+			Err(RouterError::RouteNotFound)
+		));
 
 		assert_eq!(call_handler("/v1/users/xxx"), 102);
 		assert!(routes.get("/v1/users/yyy").is_err());
