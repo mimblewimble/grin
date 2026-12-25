@@ -28,7 +28,6 @@ use crate::ser::{
 	self, deserialize_default, serialize_default, PMMRable, Readable, Reader, Writeable, Writer,
 };
 use chrono::prelude::{DateTime, Utc};
-use chrono::Duration;
 use keychain::{self, BlindingFactor};
 use std::convert::TryInto;
 use std::fmt;
@@ -447,7 +446,7 @@ impl Readable for UntrustedBlockHeader {
 	fn read<R: Reader>(reader: &mut R) -> Result<UntrustedBlockHeader, ser::Error> {
 		let header = read_block_header(reader)?;
 		let ftl = global::get_future_time_limit();
-		if header.timestamp > Utc::now() + Duration::seconds(ftl as i64) {
+		if header.timestamp.timestamp() > Utc::now().timestamp().saturating_add_unsigned(ftl) {
 			// refuse blocks whose timestamp is too far in the future
 			// this future_time_limit (FTL) is specified in grin-server.toml
 			// TODO add warning in p2p code if local time is too different from peers

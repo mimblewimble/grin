@@ -427,6 +427,21 @@ fn set_pow(header: &mut BlockHeader) {
 }
 
 #[test]
+fn large_ftl() {
+	global::set_local_chain_type(global::ChainTypes::Mainnet);
+	let header = core::genesis::genesis_main().header;
+
+	let mut vec = Vec::new();
+	ser::serialize_default(&mut vec, &header).expect("serialization failed");
+
+	for limit in [i64::MAX as u64, 1 << 63, u64::MAX] {
+		global::set_local_future_time_limit(limit);
+		let res: Result<UntrustedBlockHeader, _> = ser::deserialize_default(&mut &vec[..]);
+		assert!(res.is_ok());
+	}
+}
+
+#[test]
 fn deserialize_untrusted_header_weight() {
 	test_setup();
 	let keychain = ExtKeychain::from_random_seed(false).unwrap();
