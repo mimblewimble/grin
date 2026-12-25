@@ -327,9 +327,13 @@ where
 		Ok(true)
 	}
 
-	/// Walks all unpruned nodes in the MMR and revalidate all parent hashes
-	pub fn validate(&self) -> Result<(), String> {
-		// iterate on all parent nodes
+	/// Validates parent hashes and requires matching data for each visible leaf hash
+	/// Prunable backends use the leaf set to select leaves
+	/// Stored elements must hash like the original leaves
+	pub fn validate(&self) -> Result<(), String>
+	where
+		T::E: PMMRIndexHashable,
+	{
 		for n in 0..self.size {
 			let height = bintree_postorder_height(n);
 			if height > 0 {
@@ -349,6 +353,16 @@ where
 							}
 						}
 					}
+				}
+			} else if let Some(hash) = self.get_hash(n) {
+				let data = self.get_data(n).ok_or_else(|| {
+					format!("Invalid MMR, missing or unreadable leaf data at {}.", n + 1)
+				})?;
+				if data.hash_with_index(n) != hash {
+					return Err(format!(
+						"Invalid MMR, hash of leaf at {} does not match data.",
+						n + 1
+					));
 				}
 			}
 		}
