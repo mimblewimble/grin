@@ -1431,7 +1431,7 @@ impl Transaction {
 	/// Can be used to compare txs by their fee/weight ratio, aka feerate.
 	/// Don't use these values for anything else though due to precision multiplier.
 	pub fn fee_rate(&self) -> u64 {
-		self.fee() / self.weight()
+		self.fee().checked_div(self.weight()).unwrap_or(0)
 	}
 
 	/// Calculate transaction weight
@@ -2234,6 +2234,11 @@ mod test {
 	use crate::core::hash::Hash;
 	use crate::core::id::{ShortId, ShortIdentifiable};
 	use keychain::{ExtKeychain, Keychain, SwitchCommitmentType};
+
+	#[test]
+	fn test_empty_tx_fee_rate() {
+		assert_eq!(Transaction::empty().fee_rate(), 0);
+	}
 
 	#[test]
 	fn test_plain_kernel_ser_deser() {

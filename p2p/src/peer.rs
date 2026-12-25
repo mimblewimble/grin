@@ -517,11 +517,14 @@ impl ChainAdapter for TrackingAdapter {
 		tx: core::Transaction,
 		stem: bool,
 	) -> Result<bool, chain::Error> {
+		let Some(kernel) = tx.kernels().first() else {
+			return Ok(false);
+		};
+
 		// Do not track the tx hash for stem txs.
 		// Otherwise we fail to handle the subsequent fluff or embargo expiration
 		// correctly.
 		if !stem {
-			let kernel = &tx.kernels()[0];
 			self.push_recv(kernel.hash());
 		}
 		self.adapter.transaction_received(tx, stem)
@@ -724,5 +727,20 @@ impl NetAdapter for TrackingAdapter {
 
 	fn is_banned(&self, addr: PeerAddr) -> bool {
 		self.adapter.is_banned(addr)
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+	use crate::DummyAdapter;
+
+	#[test]
+	fn test_empty_tx() {
+		let adapter = TrackingAdapter::new(Arc::new(DummyAdapter {}));
+		for stem in [false, true] {
+			let tx = core::Transaction::empty();
+			assert!(!adapter.transaction_received(tx, stem).unwrap());
+		}
 	}
 }
