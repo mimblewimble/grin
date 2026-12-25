@@ -384,6 +384,11 @@ mod tests {
 		};
 
 		assert_eq!(call_handler("/v1/users"), 101);
+		assert!(routes.get("//v1/users").is_err());
+		assert!(matches!(
+			routes.get("/v1/users/"),
+			Err(RouterError::RouteNotFound)
+		));
 
 		assert_eq!(call_handler("/v1/users/xxx"), 102);
 		assert!(routes.get("/v1/users/yyy").is_err());
