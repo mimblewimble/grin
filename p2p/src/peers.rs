@@ -210,7 +210,7 @@ impl Peers {
 	/// Unban a peer, checks if it exists and banned then unban
 	pub fn unban_peer(&self, peer_addr: PeerAddr) -> Result<(), Error> {
 		debug!("unban_peer: peer {}", peer_addr);
-		if self.is_banned(peer_addr) {
+		if self.get_peer(peer_addr)?.flags == State::Banned {
 			self.store.unban_peer(peer_addr).map_err(Error::Store)
 		} else {
 			Err(Error::PeerNotBanned)

@@ -126,7 +126,38 @@ impl PeerStore {
 			None,
 			None,
 		)?;
-		Ok(PeerStore { db })
+		let store = PeerStore { db };
+		store.migrate_mapped_keys()?;
+		Ok(store)
+	}
+
+	/// Older versions keyed IPv4-mapped peers as `::ffff:a.b.c.d`, those records can't be
+	/// found by address anymore. Move them to the current key, unless the peer already has
+	/// a record there, as that is the one used by every lookup.
+	fn migrate_mapped_keys(&self) -> Result<(), Error> {
+		let protocol_version = self.db.protocol_version();
+		let peers = self.db.iter(Some(PEER_PREFIX), move |k, mut v| {
+			ser::deserialize::<PeerData, _>(&mut v, protocol_version, DeserializationMode::Full)
+				.map(|p| (k.to_vec(), p))
+				.map_err(From::from)
+		})?;
+		let legacy: Vec<_> = peers
+			.flatten()
+			.filter(|(k, p)| k.starts_with(b"::ffff:") && k != p.addr.as_key().as_bytes())
+			.collect();
+		if legacy.is_empty() {
+			return Ok(());
+		}
+
+		debug!("migrate_mapped_keys: {} legacy peers", legacy.len());
+		let mut batch = self.db.batch()?;
+		for (key, peer) in legacy {
+			if !self.exists_peer(peer.addr)?.0 {
+				batch.put_ser(Some(PEER_PREFIX), peer.addr.as_key().as_bytes(), &peer)?;
+			}
+			batch.delete(Some(PEER_PREFIX), &key)?;
+		}
+		batch.commit()
 	}
 
 	pub fn save_peer(&self, p: &PeerData) -> Result<(), Error> {
@@ -171,8 +202,9 @@ impl PeerStore {
 			self.db.get_ser(Some(PEER_PREFIX), key.as_bytes(), None),
 			|| format!("Peer at address: {}", peer_addr),
 		);
-		if peer.is_ok() {
-			return Ok((peer?, key));
+		match peer {
+			Err(Error::NotFoundErr(_)) => {}
+			res => return res.map(|p| (p, key)),
 		}
 		let ip_key = peer_addr.as_ip_key();
 		if ip_key == key {
