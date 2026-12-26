@@ -15,15 +15,11 @@
 //! Main for building the binary of a Grin peer-to-peer node.
 
 #[macro_use]
-extern crate clap;
-
-#[macro_use]
 extern crate log;
 use crate::config::config::SERVER_CONFIG_FILE_NAME;
 use crate::core::global;
 use crate::tools::check_seeds;
 use crate::util::init_logger;
-use clap::App;
 use grin_api as api;
 use grin_chain as chain;
 use grin_config as config;
@@ -82,10 +78,7 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-	let yml = load_yaml!("grin.yml");
-	let args = App::from_yaml(yml)
-		.version(built_info::PKG_VERSION)
-		.get_matches();
+	let args = cmd::cli().version(built_info::PKG_VERSION).get_matches();
 	let mut node_config;
 
 	let explicit_chain_type = if args.is_present("testnet") {

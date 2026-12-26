@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cli;
 mod client;
 mod config;
 mod server;
 
+pub use self::cli::cli;
 pub use self::client::client_command;
 pub use self::config::config_command_server;
 pub use self::server::server_command;
