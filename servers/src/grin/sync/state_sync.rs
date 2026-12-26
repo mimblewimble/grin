@@ -129,14 +129,27 @@ impl StateSync {
 		// check peer connection status of this sync
 		if !using_pibd {
 			if let Some(ref peer) = self.state_sync_peer {
-				if let SyncStatus::TxHashsetDownload { .. } = self.sync_state.status() {
-					if !peer.is_connected() {
+				// The sync may have left download status after losing peers
+				if let SyncStatus::TxHashsetDownload(_)
+				| SyncStatus::NoSync
+				| SyncStatus::HeaderSync { .. } = self.sync_state.status()
+				{
+					if self.peers.is_peer_disconnected(peer) {
 						sync_need_restart = true;
 						info!(
 							"state_sync: peer connection lost: {:?}. restart",
 							peer.info.addr,
 						);
 					}
+				}
+			}
+		}
+
+		// Finish the old reader before another download can use the sandbox
+		if sync_need_restart && !using_pibd {
+			if let Some(peer) = &self.state_sync_peer {
+				if !peer.stop_and_check_reader() {
+					return true;
 				}
 			}
 		}
@@ -160,8 +173,15 @@ impl StateSync {
 			return false;
 		}
 
+		if !using_pibd && sync_need_restart {
+			self.sync_state.update(SyncStatus::Initial);
+			if header_head.height < highest_height {
+				return true;
+			}
+		}
+
 		// run fast sync if applicable, normally only run one-time, except restart in error
-		if sync_need_restart || header_head.height == highest_height {
+		if sync_need_restart || header_head.height >= highest_height {
 			if using_pibd {
 				if sync_need_restart {
 					return true;
@@ -224,6 +244,11 @@ impl StateSync {
 					};
 				}
 			} else {
+				if self.state_sync_peer.is_none() {
+					self.prev_state_sync = self
+						.prev_state_sync
+						.filter(|prev| Utc::now() - *prev < Duration::seconds(3));
+				}
 				let (go, download_timeout) = self.state_sync_due();
 
 				if let SyncStatus::TxHashsetDownload { .. } = self.sync_state.status() {
@@ -238,18 +263,24 @@ impl StateSync {
 				}
 
 				if go {
-					self.state_sync_peer = None;
 					match self.request_state(header_head) {
-						Ok(peer) => {
+						Ok(Some(peer)) => {
 							self.state_sync_peer = Some(peer);
+						}
+						Ok(None) => {
+							debug!("state_sync: waiting for a suitable txhashset peer");
+							self.sync_state.update_if(SyncStatus::Initial, |status| {
+								matches!(
+									status,
+									SyncStatus::TxHashsetPibd { aborted: true, .. }
+										| SyncStatus::TxHashsetDownload(_)
+								)
+							});
 						}
 						Err(e) => self
 							.sync_state
 							.set_sync_error(chain::Error::SyncError(format!("{:?}", e))),
 					}
-
-					self.sync_state
-						.update(SyncStatus::TxHashsetDownload(Default::default()));
 				}
 			}
 		}
@@ -553,16 +584,14 @@ impl StateSync {
 		false
 	}
 
-	fn request_state(&self, header_head: &chain::Tip) -> Result<Arc<Peer>, p2p::Error> {
-		let threshold = global::state_sync_threshold() as u64;
-		let archive_interval = global::txhashset_archive_interval();
-		let mut txhashset_height = header_head.height.saturating_sub(threshold);
-		txhashset_height = txhashset_height.saturating_sub(txhashset_height % archive_interval);
-
+	fn request_state(&self, header_head: &chain::Tip) -> Result<Option<Arc<Peer>>, p2p::Error> {
 		let peers_iter = || {
 			self.peers
 				.iter()
 				.with_capabilities(Capabilities::TXHASHSET_HIST)
+				.with_filter(|peer| {
+					peer_archive_height(header_head.height, peer.info.height()).is_some()
+				})
 				.connected()
 		};
 
@@ -572,12 +601,18 @@ impl StateSync {
 
 		// Choose a random "most work" peer, preferring outbound if at all possible.
 		let peer = peers_iter().outbound().choose_random().or_else(|| {
-			warn!("no suitable outbound peer for state sync, considering inbound");
-			peers_iter().inbound().choose_random()
+			peers_iter().inbound().choose_random().inspect(|_| {
+				warn!("no suitable outbound peer for state sync, using inbound");
+			})
 		});
 
 		if let Some(peer) = peer {
-			// ask for txhashset at state_sync_threshold
+			let Some(txhashset_height) =
+				peer_archive_height(header_head.height, peer.info.height())
+			else {
+				return Ok(None);
+			};
+			// ask for the peer's archive on the local header chain
 			let mut txhashset_head = self
 				.chain
 				.get_block_header(&header_head.prev_block_h)
@@ -609,13 +644,15 @@ impl StateSync {
 				txhashset_head.height,
 				bhash
 			);
+			self.sync_state
+				.update(SyncStatus::TxHashsetDownload(Default::default()));
 			if let Err(e) = peer.send_txhashset_request(txhashset_head.height, bhash) {
 				error!("state_sync: send_txhashset_request err! {:?}", e);
 				return Err(e);
 			}
-			return Ok(peer);
+			return Ok(Some(peer));
 		}
-		Err(p2p::Error::PeerException)
+		Ok(None)
 	}
 
 	// For now this is a one-time thing (it can be slow) at initial startup.
@@ -640,7 +677,215 @@ impl StateSync {
 	fn state_sync_reset(&mut self) {
 		let _ = self.peers.unblock_peers();
 		self.prev_state_sync = None;
-		self.state_sync_peer = None;
+		if let Some(peer) = self.state_sync_peer.take() {
+			peer.clear_txhashset_request();
+		}
 		self.last_pibd_progress_check = None;
+	}
+}
+
+fn peer_archive_height(local_height: u64, peer_height: u64) -> Option<u64> {
+	let threshold = u64::from(global::state_sync_threshold());
+	let interval = global::txhashset_archive_interval();
+	let archive_height = |height: u64| {
+		let height = height.saturating_sub(threshold);
+		height - height % interval
+	};
+	let latest = archive_height(local_height);
+	let horizon = local_height.saturating_sub(u64::from(global::cut_through_horizon()));
+	// Leave one archive interval of room where the chain parameters allow it
+	let oldest = horizon + interval.min(latest.saturating_sub(horizon));
+	let archive = archive_height(peer_height);
+	(peer_height > 0 && (oldest..=latest).contains(&archive)).then_some(archive)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::core::pow;
+	use crate::grin::sync::header_sync::HeaderSync;
+	use p2p::{handshake::Handshake, DummyAdapter};
+	use std::{
+		net::{TcpListener, TcpStream},
+		path::PathBuf,
+		thread,
+	};
+
+	#[test]
+	fn zip_archive_height() {
+		global::set_local_chain_type(global::ChainTypes::Mainnet);
+		assert_eq!(peer_archive_height(21_600, 21_600), Some(18_720));
+		assert_eq!(peer_archive_height(21_600, 21_599), Some(18_000));
+		assert_eq!(peer_archive_height(21_600, 20_160), Some(17_280));
+		assert_eq!(peer_archive_height(21_600, 14_399), None);
+		assert_eq!(peer_archive_height(21_599, 21_600), None);
+		assert_eq!(peer_archive_height(21_600, 0), None);
+		assert_eq!(peer_archive_height(21_600, 14_400), None);
+		assert_eq!(peer_archive_height(21_600, 15_120), Some(12_240));
+		assert_eq!(peer_archive_height(21_601, 15_120), None);
+		assert!(12_240 >= 21_601 - u64::from(global::cut_through_horizon()));
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		assert_eq!(peer_archive_height(1050, 1049), None);
+		assert_eq!(peer_archive_height(1050, 1053), Some(1030));
+		assert_eq!(peer_archive_height(1051, 1053), None);
+		global::set_local_chain_type(global::ChainTypes::UserTesting);
+		assert_eq!(peer_archive_height(1050, 1000), None);
+		assert_eq!(peer_archive_height(1050, 1010), Some(990));
+	}
+
+	struct TestDir(PathBuf);
+	impl Drop for TestDir {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.0);
+		}
+	}
+
+	#[test]
+	fn zip_sync_recovery() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		global::set_local_nrd_enabled(true);
+		let dir = std::env::temp_dir().join(format!("grin-sync-{}", rand::random::<u64>()));
+		std::fs::create_dir(&dir).unwrap();
+		let _cleanup = TestDir(dir.clone());
+		crate::util::file::copy_dir_to(
+			std::path::Path::new("../chain/tests/test_data/chain_raw"),
+			&dir.join("source"),
+		)
+		.unwrap();
+		let genesis = pow::mine_genesis_block().unwrap();
+		let open = |name| {
+			let chain = chain::Chain::init(
+				dir.join(name).to_str().unwrap().into(),
+				Arc::new(chain::types::NoopAdapter {}),
+				genesis.clone(),
+				pow::verify_size,
+				false,
+				None,
+			)
+			.unwrap();
+			Arc::new(chain)
+		};
+		let source = open("source");
+		let chain = open("node");
+		let headers: Vec<_> = (1..=1050)
+			.map(|height| source.get_header_by_height(height).unwrap())
+			.collect();
+		for batch in headers.chunks(10) {
+			chain
+				.sync_block_headers(batch, chain.head().unwrap(), chain::Options::SKIP_POW)
+				.unwrap();
+		}
+		let store = p2p::store::PeerStore::new(dir.join("peers").to_str().unwrap()).unwrap();
+		let peers = Arc::new(p2p::Peers::new(
+			store,
+			Arc::new(DummyAdapter {}),
+			Default::default(),
+		));
+		let sync = Arc::new(SyncState::new());
+		let mut clients = Vec::new();
+		let mut connect = |caps, height| {
+			let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+			let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+			let addr = PeerAddr(socket.local_addr().unwrap());
+			let header = source.get_header_by_height(height).unwrap();
+			let work = header.total_difficulty();
+			let client = thread::spawn(move || {
+				global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+				Handshake::new(Default::default(), Default::default())
+					.initiate(caps, work, addr, &mut socket)
+					.unwrap();
+				socket
+			});
+			let (conn, _) = listener.accept().unwrap();
+			let peer = Peer::accept(
+				conn,
+				Capabilities::default(),
+				chain.head().unwrap().total_difficulty,
+				&Handshake::new(Default::default(), Default::default()),
+				Arc::new(DummyAdapter {}),
+			)
+			.unwrap();
+			let peer = Arc::new(peer);
+			peer.info.update(height, work);
+			peers.add_connected(peer.clone()).unwrap();
+			clients.push(client.join().unwrap());
+			peer
+		};
+		let head = chain.header_head().unwrap();
+
+		let peer = connect(
+			Capabilities::HEADER_HIST | Capabilities::TXHASHSET_HIST,
+			1053,
+		);
+		peer.info
+			.update(1060, peer.info.total_difficulty() + Difficulty::from_num(1));
+		// Import errors must resume header sync even at the current target height
+		let mut state = StateSync::new(sync.clone(), peers.clone(), chain.clone());
+		state.set_pibd_aborted();
+		sync.update(SyncStatus::TxHashsetSave);
+		sync.set_sync_error(chain::Error::SyncError("import failed".into()));
+		state.check_run(&head, head.height, Default::default());
+		assert!(sync.sync_error().is_none());
+		assert_eq!(sync.status(), SyncStatus::Initial);
+		let mut headers = HeaderSync::new(sync.clone(), peers.clone(), chain.clone());
+		assert!(headers.check_run(head).unwrap());
+		assert!(matches!(
+			sync.status(),
+			SyncStatus::HeaderSync {
+				highest_height: 1060,
+				..
+			}
+		));
+
+		peers.stop();
+		for timeout in [false, true] {
+			let old = connect(Capabilities::TXHASHSET_HIST, 1049);
+			let mut state = StateSync::new(sync.clone(), peers.clone(), chain.clone());
+			state.set_pibd_aborted();
+			sync.update(SyncStatus::Initial);
+			// Reject an archive below the horizon, then retry with a suitable peer
+			state.check_run(&head, head.height - 1, Default::default());
+			assert!(!matches!(sync.status(), SyncStatus::TxHashsetDownload(_)));
+			assert!(sync.sync_error().is_none());
+			state.prev_state_sync = Some(Utc::now() - Duration::seconds(4));
+			let tip = source.head().unwrap();
+			old.info.update(tip.height, tip.total_difficulty);
+			state.check_run(&head, head.height - 1, Default::default());
+			assert!(matches!(sync.status(), SyncStatus::TxHashsetDownload(_)));
+			if timeout {
+				state.prev_state_sync = Some(Utc::now() - Duration::minutes(11));
+				state.check_run(&head, head.height, Default::default());
+			} else {
+				sync.set_sync_error(chain::Error::SyncError("download failed".into()));
+			}
+			assert!(sync.sync_error().is_some());
+			old.info.live_info.write().height = 0;
+			let new = connect(Capabilities::TXHASHSET_HIST, 1053);
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			loop {
+				state.check_run(&head, head.height, Default::default());
+				if sync.sync_error().is_none() {
+					assert!(!old.is_connected());
+					break;
+				}
+				assert!(std::time::Instant::now() < deadline);
+				thread::sleep(std::time::Duration::from_millis(10));
+			}
+			assert!(new.is_connected());
+			assert!(matches!(sync.status(), SyncStatus::TxHashsetDownload(_)));
+			if timeout {
+				let archive = source.txhashset_archive_header().unwrap();
+				let (_, _, file) = source.txhashset_read(archive.hash()).unwrap();
+				assert!(!chain
+					.txhashset_write(archive.hash(), file, sync.as_ref())
+					.unwrap());
+				assert!(!chain
+					.check_txhashset_needed(&chain.fork_point().unwrap())
+					.unwrap());
+				state.check_run(&head, head.height, Default::default());
+				assert!(new.is_connected());
+			}
+			peers.stop();
+		}
 	}
 }

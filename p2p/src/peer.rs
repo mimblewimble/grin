@@ -18,7 +18,6 @@ use std::fmt;
 use std::fs::File;
 use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::chain;
@@ -60,12 +59,10 @@ pub struct Peer {
 	tracking_adapter: TrackingAdapter,
 	tracker: Arc<conn::Tracker>,
 	send_handle: Mutex<conn::ConnHandle>,
-	// we need a special lock for stop operation, can't reuse handle mutex for that
-	// because it may be locked by different reasons, so we should wait for that, close
-	// mutex can be taken only during shutdown, it happens once
-	stop_handle: Mutex<conn::StopHandle>,
-	// Whether or not we requested a txhashset from this peer
-	state_sync_requested: Arc<AtomicBool>,
+	// Stopping must work while sending or joining a thread
+	stop_handle: conn::StopHandle,
+	// The txhashset requested from this peer
+	state_sync_requested: Arc<Mutex<Option<(u64, Hash)>>>,
 }
 
 impl fmt::Debug for Peer {
@@ -78,7 +75,7 @@ impl Peer {
 	// Only accept and connect can be externally used to build a peer
 	fn new(info: PeerInfo, conn: TcpStream, adapter: Arc<dyn NetAdapter>) -> std::io::Result<Peer> {
 		let state = Arc::new(RwLock::new(State::Connected));
-		let state_sync_requested = Arc::new(AtomicBool::new(false));
+		let state_sync_requested = Arc::new(Mutex::new(None));
 		let tracking_adapter = TrackingAdapter::new(adapter);
 		let handler = Protocol::new(
 			Arc::new(tracking_adapter.clone()),
@@ -86,9 +83,8 @@ impl Peer {
 			state_sync_requested.clone(),
 		);
 		let tracker = Arc::new(conn::Tracker::new());
-		let (sendh, stoph) = conn::listen(conn, info.version, tracker.clone(), handler)?;
+		let (sendh, stop_handle) = conn::listen(conn, info.version, tracker.clone(), handler)?;
 		let send_handle = Mutex::new(sendh);
-		let stop_handle = Mutex::new(stoph);
 		Ok(Peer {
 			info,
 			state,
@@ -184,7 +180,7 @@ impl Peer {
 
 	/// Whether this peer is currently connected.
 	pub fn is_connected(&self) -> bool {
-		State::Connected == *self.state.read()
+		State::Connected == *self.state.read() && !self.stop_handle.reader_finished()
 	}
 
 	/// Whether this peer has been banned.
@@ -370,11 +366,17 @@ impl Peer {
 			"Asking {} for txhashset archive at {} {}.",
 			self.info.addr, height, hash
 		);
-		self.state_sync_requested.store(true, Ordering::Relaxed);
-		self.send(
+		let mut requested = self.state_sync_requested.lock();
+		let result = self.send(
 			&TxHashSetRequest { hash, height },
 			msg::Type::TxHashSetRequest,
-		)
+		);
+		*requested = result.is_ok().then_some((height, hash));
+		result
+	}
+
+	pub fn clear_txhashset_request(&self) {
+		self.state_sync_requested.lock().take();
 	}
 
 	pub fn send_bitmap_segment_request(
@@ -436,19 +438,18 @@ impl Peer {
 	/// Stops the peer
 	pub fn stop(&self, reason: &str) {
 		debug!("Stopping peer {:?}, reason: {}", self.info.addr, reason);
-		match self.stop_handle.try_lock() {
-			Some(handle) => handle.stop(),
-			None => error!("can't get stop lock for peer"),
-		}
+		self.stop_handle.stop();
+	}
+
+	pub fn stop_and_check_reader(&self) -> bool {
+		self.stop_handle.stop();
+		self.stop_handle.reader_finished()
 	}
 
 	/// Waits until the peer's thread exit
 	pub fn wait(&self) {
 		debug!("Waiting for peer {:?} to stop", self.info.addr);
-		match self.stop_handle.try_lock() {
-			Some(mut handle) => handle.wait(),
-			None => error!("can't get stop lock for peer"),
-		}
+		self.stop_handle.wait();
 	}
 }
 
