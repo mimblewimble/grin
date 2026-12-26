@@ -1370,7 +1370,10 @@ impl<'a> Extension<'a> {
 	/// Once the PIBD set is downloaded, we need to ensure that the respective leaf sets
 	/// match the bitmap (particularly in the case of outputs being spent after a PIBD catch-up)
 	pub fn update_leaf_sets(&mut self, bitmap: &Bitmap) -> Result<(), Error> {
-		let flipped = bitmap.flip(0u32..bitmap.maximum().unwrap() + 1);
+		let max = bitmap
+			.maximum()
+			.ok_or_else(|| Error::InvalidTxHashSet("empty output bitmap".into()))?;
+		let flipped = bitmap.flip(0..=max);
 		for spent_pmmr_index in flipped.iter() {
 			let pos0 = pmmr::insertion_to_pmmr_index(spent_pmmr_index.into());
 			self.output_pmmr.remove_from_leaf_set(pos0);
@@ -2253,6 +2256,22 @@ mod tests {
 			.expect("system time")
 			.as_nanos();
 		std::env::temp_dir().join(format!("grin_txhashset_{}_{}", name, nanos))
+	}
+
+	#[test]
+	fn empty_bitmap() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path().to_str().unwrap();
+		let store = Arc::new(ChainStore::new(root, None).unwrap());
+		let mut trees = TxHashSet::open(root.into(), store, None).unwrap();
+		let genesis = global::get_genesis_block();
+		let mut ext = Extension::new(&mut trees, Tip::from_header(&genesis.header));
+
+		assert!(matches!(
+			ext.update_leaf_sets(&Bitmap::new()),
+			Err(Error::InvalidTxHashSet(_))
+		));
 	}
 
 	#[test]
