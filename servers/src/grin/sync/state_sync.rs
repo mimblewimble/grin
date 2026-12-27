@@ -425,6 +425,8 @@ impl StateSync {
 
 		let peers = self.peers.clone();
 		let sync_state = self.sync_state.clone();
+		let threshold = u64::from(global::state_sync_threshold());
+		let interval = global::txhashset_archive_interval();
 		for (seg_id, excluded_peer) in request_candidates.iter() {
 			if sent_requests >= request_budget {
 				break;
@@ -434,17 +436,22 @@ impl StateSync {
 				continue;
 			}
 
-			// First, get max difficulty or greater peers
-			let peers_iter = || peers.iter().connected();
-			let max_diff = peers_iter().max_difficulty().unwrap_or(Difficulty::zero());
-			let peers_iter_max = || peers_iter().with_difficulty(|x| x >= max_diff);
-
-			// Then, further filter by PIBD capabilities v1
-			let peers_iter_pibd = || {
-				peers_iter_max()
+			// Filter by segment before comparing work
+			let candidates = || {
+				peers
+					.iter()
 					.with_capabilities(Capabilities::PIBD_HIST_1)
+					.exclude(*excluded_peer)
 					.connected()
+					.with_filter(|p| {
+						archive_height(p.info.height(), threshold, interval)
+							== archive_header.height
+							&& !peers.is_blocked(p.info.addr)
+							&& !sync_state.rejected_pibd_segment_from_peer(seg_id, p.info.addr.0)
+					})
 			};
+			let max_diff = candidates().max_difficulty().unwrap_or(Difficulty::zero());
+			let peers_iter_pibd = || candidates().with_difficulty(|x| x >= max_diff);
 			let height_slack = pibd_params::SYNC_PEER_HEIGHT_SLACK_BLOCKS;
 			let max_pibd_height = peers_iter_pibd()
 				.into_iter()
@@ -457,16 +464,8 @@ impl StateSync {
 				})
 			};
 
-			let peer_usable = |p: &Arc<Peer>| {
-				!peers.is_blocked(p.info.addr)
-					&& !sync_state.rejected_pibd_segment_from_peer(seg_id, p.info.addr.0)
-			};
-
-			// If there are no suitable PIBD-Enabled peers, AND there hasn't been one for a minute,
-			// abort PIBD and fall back to txhashset download
-			// Waiting a minute helps ensures that the cancellation isn't simply due to a single non-PIBD enabled
-			// peer having the max difficulty
-			if available_pibd_peers().with_filter(peer_usable).count() == 0 {
+			// Wait before falling back to ZIP
+			if available_pibd_peers().count() == 0 {
 				if self.earliest_zero_pibd_peer_time.is_none() {
 					self.set_earliest_zero_pibd_peer_time(Some(Utc::now()));
 				}
@@ -475,7 +474,7 @@ impl StateSync {
 					< Utc::now()
 				{
 					info!(
-						"state_sync: PIBD aborted for archive header {} at height {}; no PIBD-enabled max-difficulty peers for {} seconds, falling back to TxHashset.zip download",
+						"state_sync: PIBD aborted for archive header {} at height {}; no suitable PIBD peers for {} seconds, falling back to TxHashset.zip download",
 						archive_header.hash(),
 						archive_header.height,
 						pibd_params::TXHASHSET_ZIP_FALLBACK_TIME_SECS
@@ -491,20 +490,10 @@ impl StateSync {
 				self.set_earliest_zero_pibd_peer_time(None)
 			}
 
-			// Choose a random "most work" peer, excluding peer from stale/retry segment
-			// and preferring outbound if at all possible.
 			let peer = available_pibd_peers()
 				.outbound()
-				.with_filter(peer_usable)
-				.exclude(*excluded_peer)
 				.choose_random()
-				.or_else(|| {
-					available_pibd_peers()
-						.inbound()
-						.with_filter(peer_usable)
-						.exclude(*excluded_peer)
-						.choose_random()
-				});
+				.or_else(|| available_pibd_peers().inbound().choose_random());
 			if let Some(p) = peer {
 				// add to list of segments that are being tracked
 				self.sync_state
@@ -643,4 +632,9 @@ impl StateSync {
 		self.state_sync_peer = None;
 		self.last_pibd_progress_check = None;
 	}
+}
+
+fn archive_height(height: u64, threshold: u64, interval: u64) -> u64 {
+	let height = height.saturating_sub(threshold);
+	height - height % interval
 }
