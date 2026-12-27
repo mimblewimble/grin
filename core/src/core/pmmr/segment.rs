@@ -351,11 +351,11 @@ impl<T> Segment<T>
 where
 	T: Readable + Writeable + Debug,
 {
-	/// Generate a segment from a PMMR
+	/// Generate a segment from a PMMR using the bitmap to select sparse hashes
 	pub fn from_pmmr<U, B>(
 		segment_id: SegmentIdentifier,
 		pmmr: &ReadonlyPMMR<'_, U, B>,
-		prunable: bool,
+		bitmap: Option<&Bitmap>,
 	) -> Result<Self, SegmentError>
 	where
 		U: PMMRable<E = T>,
@@ -368,24 +368,76 @@ where
 			return Err(SegmentError::NonExistent);
 		}
 
-		// Fill leaf data and hashes
 		let (segment_first_pos, segment_last_pos) = segment.segment_pos_range(mmr_size);
+
 		for pos0 in segment_first_pos..=segment_last_pos {
-			if pmmr::is_leaf(pos0) {
+			if !pmmr::is_leaf(pos0) {
+				continue;
+			}
+			let include = match bitmap {
+				None => true,
+				Some(bm) => {
+					let idx_1 = pmmr::n_leaves(pos0 + 1) - 1;
+					let idx_2 = if pmmr::is_left_sibling(pos0) {
+						idx_1 + 1
+					} else {
+						idx_1 - 1
+					};
+					bm.contains(idx_1 as u32) || bm.contains(idx_2 as u32) || pos0 == mmr_size - 1
+				}
+			};
+			if include {
 				if let Some(data) = pmmr.get_data_from_file(pos0) {
 					segment.leaf_data.push(data);
 					segment.leaf_pos.push(pos0);
-					continue;
-				} else if !prunable {
+				} else if bitmap.is_none() {
 					return Err(SegmentError::MissingLeaf(pos0));
 				}
 			}
-			// TODO: optimize, no need to send every intermediary hash
-			if prunable {
-				if let Some(hash) = pmmr.get_from_file(pos0) {
-					segment.hashes.push(hash);
-					segment.hash_pos.push(pos0);
+		}
+
+		if bitmap.is_some() {
+			let mut needed = Vec::<(u64, Hash)>::new();
+			let mut stack = Vec::<(u64, bool)>::new();
+			for pos0 in segment_first_pos..=segment_last_pos {
+				let height = pmmr::bintree_postorder_height(pos0);
+				let is_known = if height == 0 {
+					segment.leaf_pos.binary_search(&pos0).is_ok()
+				} else {
+					let (_, right_known) = stack.pop().unwrap();
+					let (_, left_known) = stack.pop().unwrap();
+					match (left_known, right_known) {
+						(true, true) => true,
+						(false, false) => false,
+						(known_l, _known_r) => {
+							let left_child_pos = 1 + pos0 - (1 << height);
+							let need_pos = if known_l {
+								pos0 - 1
+							} else {
+								left_child_pos - 1
+							};
+							if let Some(hash) = pmmr.get_from_file(need_pos) {
+								needed.push((need_pos, hash));
+								true
+							} else {
+								false
+							}
+						}
+					}
+				};
+				stack.push((pos0, is_known));
+			}
+			for (pos0, known) in stack {
+				if !known {
+					if let Some(hash) = pmmr.get_from_file(pos0) {
+						needed.push((pos0, hash));
+					}
 				}
+			}
+			needed.sort_unstable_by_key(|&(pos0, _)| pos0);
+			for (pos0, hash) in needed {
+				segment.hash_pos.push(pos0);
+				segment.hashes.push(hash);
 			}
 		}
 
