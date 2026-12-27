@@ -22,6 +22,17 @@ use chrono::prelude::Utc;
 use grin_core as core;
 
 #[test]
+fn missing_sibling_no_append() {
+	let mut backend: VecBackend<TestElem> = VecBackend::new();
+	{
+		let mut pmmr = PMMR::new(&mut backend);
+		assert!(pmmr.push_pruned_subtree(Hash::default(), 1).is_err());
+		assert_eq!(pmmr.unpruned_size(), 0);
+	}
+	assert_eq!(backend.size(), 0);
+}
+
+#[test]
 fn some_peak_map() {
 	assert_eq!(pmmr::peak_map_height(0), (0b0, 0));
 	assert_eq!(pmmr::peak_map_height(1), (0b1, 0));

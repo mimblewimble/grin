@@ -316,6 +316,16 @@ impl StateSync {
 				let res = d.apply_next_segments();
 				if let Err(e) = res {
 					error!("error applying segment: {}", e);
+					if matches!(
+						&e,
+						chain::Error::TxHashSetErr(msg)
+							if msg == "missing left sibling in tree, should not have been pruned"
+					) {
+						if let Some(peer) = d.failed_segment_peer() {
+							warn!("retrying PIBD without peer {}", peer);
+							self.sync_state.reject_pibd_peer_after_apply(peer);
+						}
+					}
 					self.sync_state
 						.update_pibd_progress(false, true, 0, 1, &archive_header);
 					return false;
