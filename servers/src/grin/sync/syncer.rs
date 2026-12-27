@@ -241,42 +241,43 @@ impl SyncRunner {
 		let local_diff = head.total_difficulty;
 		let mut is_syncing = self.sync_state.is_syncing();
 
-		// Find a peer with greatest known difficulty.
-		// Consider all peers, both inbound and outbound.
-		// We will prioritize syncing against outbound peers exclusively when possible.
-		// But we do support syncing against an inbound peer if greater work than any outbound peers.
-		let max_diff = self
-			.peers
-			.iter()
-			.connected()
-			.max_difficulty()
-			.unwrap_or(Difficulty::zero());
-		let peer = self
-			.peers
-			.iter()
-			.with_difficulty(|x| x >= max_diff)
-			.connected()
-			.choose_random();
+		// Pick the header peer with the most work
+		let peers = || {
+			self.peers
+				.iter()
+				.with_capabilities(p2p::Capabilities::HEADER_HIST)
+				.connected()
+		};
+		let max_diff = peers().max_difficulty().unwrap_or(Difficulty::zero());
+		let peer = peers().with_difficulty(|x| x >= max_diff).choose_random();
 
-		let peer_info = if let Some(p) = peer {
-			p.info.clone()
+		// Keep syncing to the local header tip
+		let local = use_local_headers(&head, &header_head, max_diff, is_syncing);
+		if is_syncing && local && (peer.is_some() || self.peers.iter().connected().count() > 0) {
+			return Ok((true, header_head.height));
+		}
+
+		// Resume from local headers with a suitable block peer
+		let (target_diff, target_height) = if !is_syncing
+			&& local
+			&& self.peers.iter().connected().into_iter().any(|p| {
+				p.info.total_difficulty() > local_diff
+					&& (!self.chain.archive_mode()
+						|| p.info.capabilities.contains(p2p::Capabilities::BLOCK_HIST))
+			}) {
+			(header_head.total_difficulty, header_head.height)
+		} else if let Some(p) = peer {
+			let info = p.info.live_info.read();
+			(info.total_difficulty, info.height)
 		} else {
-			warn!("sync: no peers available, disabling sync");
+			warn!("sync: no header peers available, disabling sync");
 			return Ok((false, 0));
 		};
 
 		// if we're already syncing, we're caught up if no peer has a higher
 		// difficulty than us
 		if is_syncing {
-			if peer_info.total_difficulty() <= local_diff {
-				if header_head.height > head.height || header_head.total_difficulty > local_diff {
-					debug!(
-						"sync: body head {} @ {} is behind header head {} @ {}, staying in sync",
-						head.height, local_diff, header_head.height, header_head.total_difficulty
-					);
-					return Ok((true, peer_info.height().max(header_head.height)));
-				}
-
+			if target_diff <= local_diff {
 				info!(
 					"synchronized at {} @ {} [{}]",
 					local_diff.to_num(),
@@ -302,17 +303,103 @@ impl SyncRunner {
 					.fold(Difficulty::zero(), |sum, val| sum + val)
 			};
 
-			let peer_diff = peer_info.total_difficulty();
-			if peer_diff > local_diff + threshold {
+			if target_diff > local_diff + threshold {
 				info!(
-					"sync: total_difficulty {}, peer_difficulty {}, threshold {} (last 5 blocks), enabling sync",
+					"sync: total_difficulty {}, target_difficulty {}, threshold {} (last 5 blocks), enabling sync",
 					local_diff,
-					peer_diff,
+					target_diff,
 					threshold,
 				);
 				is_syncing = true;
 			}
 		}
-		Ok((is_syncing, peer_info.height()))
+		Ok((is_syncing, target_height))
 	}
+}
+
+fn use_local_headers(
+	head: &chain::Tip,
+	headers: &chain::Tip,
+	max_diff: Difficulty,
+	syncing: bool,
+) -> bool {
+	max_diff <= headers.total_difficulty
+		&& (headers.total_difficulty > head.total_difficulty
+			|| (syncing && headers.height > head.height))
+}
+
+#[test]
+fn mixed_peers() -> Result<(), p2p::Error> {
+	use crate::core::pow;
+	use p2p::{handshake::Handshake, Capabilities, DummyAdapter, Peer, PeerAddr};
+	use std::net::{TcpListener, TcpStream};
+
+	struct TestDir(std::path::PathBuf);
+	impl Drop for TestDir {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.0);
+		}
+	}
+
+	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+	global::set_local_nrd_enabled(true);
+	let dir = std::env::temp_dir().join(format!("grin-sync-{}", rand::random::<u64>()));
+	std::fs::create_dir(&dir)?;
+	let dir = TestDir(dir);
+	let db = dir.0.join("chain");
+	let fixture = std::path::Path::new("../chain/tests/test_data/chain_raw");
+	crate::util::file::copy_dir_to(fixture, &db)?;
+	let chain = Arc::new(chain::Chain::init(
+		db.to_str().unwrap().into(),
+		Arc::new(chain::types::NoopAdapter {}),
+		pow::mine_genesis_block().unwrap(),
+		pow::verify_size,
+		false,
+		None,
+	)?);
+	let store = p2p::store::PeerStore::new(dir.0.join("peers").to_str().unwrap())?;
+	let adapter = Arc::new(DummyAdapter {});
+	let peers = Arc::new(p2p::Peers::new(store, adapter.clone(), Default::default()));
+	let listener = TcpListener::bind("127.0.0.1:0")?;
+	let hs = Handshake::new(Default::default(), Default::default());
+	let local = chain.genesis().total_difficulty();
+	let connect = |caps, height| -> Result<TcpStream, p2p::Error> {
+		let work = chain.get_header_by_height(height)?.total_difficulty();
+		let mut socket = TcpStream::connect(listener.local_addr()?)?;
+		let addr = PeerAddr(socket.local_addr()?);
+		let client = thread::spawn(move || {
+			global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+			Handshake::new(Default::default(), Default::default())
+				.initiate(caps, work, addr, &mut socket)
+				.unwrap();
+			socket
+		});
+		let (conn, _) = listener.accept()?;
+		let peer = Peer::accept(conn, Default::default(), local, &hs, adapter.clone())?;
+		peer.info.update(height, work);
+		peers.add_connected(Arc::new(peer))?;
+		Ok(client.join().unwrap())
+	};
+
+	// The ZIP peer has the most work
+	let headers = connect(Capabilities::HEADER_HIST, 1051)?;
+	let pibd = connect(Capabilities::PIBD_HIST_1, 1050)?;
+	let _zip = connect(Capabilities::TXHASHSET_HIST, 1052)?;
+	chain.reset_chain_head(chain.get_header_by_height(1050)?, true)?;
+	chain.reset_chain_head_to_genesis()?;
+	let sync = Arc::new(SyncState::new());
+	let runner = SyncRunner::new(sync.clone(), peers.clone(), chain, Default::default());
+	assert_eq!(runner.needs_syncing()?, (true, 1051));
+	peers.disconnect_peer(PeerAddr(headers.local_addr()?), "test")?;
+	let (active, target) = runner.needs_syncing()?;
+	let mut state = StateSync::new(sync.clone(), peers.clone(), runner.chain.clone());
+	state.check_run(&runner.chain.header_head()?, target, runner.stop_state);
+	peers.stop();
+
+	assert_eq!((active, target), (true, 1050));
+	let requests = sync.remove_stale_pibd_requests(0);
+	let addr = pibd.local_addr()?;
+	assert!(!requests.is_empty());
+	assert!(requests.iter().all(|(_, peer)| *peer == Some(addr)));
+	Ok(())
 }
