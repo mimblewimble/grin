@@ -72,6 +72,7 @@ pub struct Server {
 	pub stop_state: Arc<StopState>,
 	/// Maintain a lock_file so we do not run multiple Grin nodes from same dir.
 	lock_file: Arc<File>,
+	net_adapter: Arc<NetToChainAdapter<PoolToChainAdapter, PoolToNetAdapter>>,
 	start_time: time::Instant,
 	connect_thread: Option<JoinHandle<()>>,
 	sync_thread: JoinHandle<()>,
@@ -212,13 +213,13 @@ impl Server {
 
 		pool_adapter.set_chain(shared_chain.clone());
 
-		let net_adapter = Arc::new(NetToChainAdapter::new(
+		let net_adapter = NetToChainAdapter::new(
 			sync_state.clone(),
 			shared_chain.clone(),
 			tx_pool.clone(),
 			config.clone(),
 			init_net_hooks(&config)?,
-		));
+		);
 
 		// Initialize our capabilities.
 		// Currently, either "default" or with optional "archive_mode" (block history) support enabled.
@@ -343,6 +344,7 @@ impl Server {
 			state_info,
 			stop_state,
 			lock_file,
+			net_adapter,
 			start_time,
 			connect_thread,
 			sync_thread,
@@ -617,6 +619,7 @@ impl Server {
 		// this call is blocking and makes sure all peers stop, however
 		// we can't be sure that we stopped a listener blocked on accept, so we don't join the p2p thread
 		self.p2p.stop();
+		self.net_adapter.stop_worker();
 		let _ = self.lock_file.unlock();
 		warn!("Shutdown complete");
 	}

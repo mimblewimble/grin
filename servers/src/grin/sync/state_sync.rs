@@ -19,7 +19,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::chain::{self, pibd_params, SyncState, SyncStatus};
-use crate::core::core::{hash::Hashed, pmmr::segment::SegmentType};
+use crate::core::core::{
+	hash::Hashed,
+	pmmr::segment::{SegmentType, SegmentTypeIdentifier},
+};
 use crate::core::global;
 use crate::core::pow::Difficulty;
 use crate::p2p::{self, Capabilities, Peer, PeerAddr};
@@ -275,7 +278,10 @@ impl StateSync {
 				.filter_map(|(_, peer_addr)| peer_addr.map(PeerAddr))
 				.collect();
 			for peer_addr in stale_peers {
-				// TODO: Consider retry-only exclusion first, and block after repeated PIBD timeouts.
+				let peer = self.peers.get_connected_peer(peer_addr);
+				if let Some(peer) = &peer {
+					peer.info.live_info.write().pibd_response = None;
+				}
 				if self.peers.is_blocked(peer_addr) {
 					debug!(
 						"state_sync: peer {} already blocked after PIBD timeout",
@@ -284,15 +290,14 @@ impl StateSync {
 					continue;
 				}
 				let _ = self.peers.block_peer(peer_addr, "PIBD segment timeout");
-				let is_outbound = self.peers.iter().outbound().by_addr(peer_addr).is_some();
-				if is_outbound {
+				if let Some(peer) = peer.filter(|peer| peer.info.is_outbound()) {
 					debug!(
 						"state_sync: disconnecting outbound peer {} after PIBD timeout",
 						peer_addr
 					);
 					if let Err(e) = self
 						.peers
-						.disconnect_peer(peer_addr, "PIBD segment timeout")
+						.disconnect_peer_if_current(&peer, "PIBD segment timeout")
 					{
 						debug!(
 							"state_sync: failed to disconnect timed-out peer {}: {:?}",
@@ -357,11 +362,7 @@ impl StateSync {
 		if request_budget > 0 {
 			if let Some(mut de) = desegmenter.try_write() {
 				if let Some(d) = de.as_mut() {
-					// Figure out the next segments we need, looking past currently
-					// pending requests so we can keep the request window full.
-					next_segment_ids = d.next_desired_segments(
-						pibd_params::SEGMENT_REQUEST_COUNT + pending_segment_count,
-					);
+					next_segment_ids = pibd_candidates(d, &self.sync_state, pending_segment_count);
 					if !next_segment_ids.is_empty() {
 						trace!(
 							"state_sync: requesting {} PIBD segment candidate(s)",
@@ -429,21 +430,14 @@ impl StateSync {
 			if sent_requests >= request_budget {
 				break;
 			}
-			if self.sync_state.contains_pibd_segment(seg_id) {
-				trace!("Request list contains, continuing: {:?}", seg_id);
-				continue;
-			}
-
 			// First, get max difficulty or greater peers
 			let peers_iter = || peers.iter().connected();
 			let max_diff = peers_iter().max_difficulty().unwrap_or(Difficulty::zero());
-			let peers_iter_max = || peers_iter().with_difficulty(|x| x >= max_diff);
-
 			// Then, further filter by PIBD capabilities v1
 			let peers_iter_pibd = || {
-				peers_iter_max()
+				peers_iter()
+					.with_difficulty(|x| x >= max_diff)
 					.with_capabilities(Capabilities::PIBD_HIST_1)
-					.connected()
 			};
 			let height_slack = pibd_params::SYNC_PEER_HEIGHT_SLACK_BLOCKS;
 			let max_pibd_height = peers_iter_pibd()
@@ -454,24 +448,17 @@ impl StateSync {
 			let available_pibd_peers = || {
 				peers_iter_pibd().with_filter(|p| {
 					p.info.height().saturating_add(height_slack) >= max_pibd_height
+						&& !peers.is_blocked(p.info.addr)
+						&& !sync_state.rejected_pibd_segment_from_peer(seg_id, p.info.addr.0)
 				})
 			};
 
-			let peer_usable = |p: &Arc<Peer>| {
-				!peers.is_blocked(p.info.addr)
-					&& !sync_state.rejected_pibd_segment_from_peer(seg_id, p.info.addr.0)
-			};
-
-			// If there are no suitable PIBD-Enabled peers, AND there hasn't been one for a minute,
-			// abort PIBD and fall back to txhashset download
-			// Waiting a minute helps ensures that the cancellation isn't simply due to a single non-PIBD enabled
-			// peer having the max difficulty
-			if available_pibd_peers().with_filter(peer_usable).count() == 0 {
-				if self.earliest_zero_pibd_peer_time.is_none() {
-					self.set_earliest_zero_pibd_peer_time(Some(Utc::now()));
-				}
-				if self.earliest_zero_pibd_peer_time.unwrap()
-					+ Duration::seconds(pibd_params::TXHASHSET_ZIP_FALLBACK_TIME_SECS)
+			// Fall back to TxHashset.zip after the configured interval without suitable PIBD peers
+			if available_pibd_peers().into_iter().next().is_none() {
+				let since = self
+					.earliest_zero_pibd_peer_time
+					.get_or_insert_with(Utc::now);
+				if *since + Duration::seconds(pibd_params::TXHASHSET_ZIP_FALLBACK_TIME_SECS)
 					< Utc::now()
 				{
 					info!(
@@ -491,19 +478,21 @@ impl StateSync {
 				self.set_earliest_zero_pibd_peer_time(None)
 			}
 
-			// Choose a random "most work" peer, excluding peer from stale/retry segment
-			// and preferring outbound if at all possible.
+			let peer_key = |p: &Arc<Peer>| {
+				let pending = sync_state.pending_pibd_segments_from(p.info.addr.0);
+				pibd_peer_key(p.info.live_info.read().pibd_response, pending, Utc::now())
+			};
 			let peer = available_pibd_peers()
 				.outbound()
-				.with_filter(peer_usable)
 				.exclude(*excluded_peer)
-				.choose_random()
+				.into_iter()
+				.min_by_key(&peer_key)
 				.or_else(|| {
 					available_pibd_peers()
 						.inbound()
-						.with_filter(peer_usable)
 						.exclude(*excluded_peer)
-						.choose_random()
+						.into_iter()
+						.min_by_key(&peer_key)
 				});
 			if let Some(p) = peer {
 				// add to list of segments that are being tracked
@@ -529,6 +518,10 @@ impl StateSync {
 						p.info.addr, e
 					);
 					self.sync_state.remove_pibd_segment(seg_id);
+					if matches!(e, p2p::Error::Send(_)) {
+						let _ = peers.disconnect_peer_if_current(&p, "PIBD request send failure");
+					}
+					continue;
 				} else if let Some(prev_peer) = excluded_peer {
 					if p.info.addr.0 != *prev_peer {
 						info!(
@@ -642,5 +635,53 @@ impl StateSync {
 		self.prev_state_sync = None;
 		self.state_sync_peer = None;
 		self.last_pibd_progress_check = None;
+	}
+}
+
+pub(super) fn pibd_candidates(
+	d: &mut chain::txhashset::Desegmenter,
+	state: &SyncState,
+	pending: usize,
+) -> Vec<SegmentTypeIdentifier> {
+	// Look past pending requests to keep the window full
+	let mut ids = d.next_desired_segments(pibd_params::SEGMENT_REQUEST_COUNT + pending);
+	ids.retain(|id| !state.contains_pibd_segment(id));
+	ids
+}
+
+fn pibd_peer_key(
+	response: Option<(i64, DateTime<Utc>)>,
+	pending: usize,
+	now: DateTime<Utc>,
+) -> (i64, usize) {
+	let score = response
+		.filter(|(_, received)| {
+			*received + Duration::seconds(pibd_params::SEGMENT_REQUEST_TIMEOUT_SECS * 4) > now
+		})
+		.map(|(ms, _)| {
+			ms.max(1)
+				.saturating_mul((pending * pending + 1) as i64)
+				.max((pending as i64 + 1).saturating_mul(p2p::msg::MIN_MSG_INTERVAL_MS as i64))
+		})
+		.unwrap_or(if pending == 0 { 0 } else { i64::MAX });
+	(score, pending)
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	#[test]
+	fn pibd_peer_order() {
+		let now = Utc::now();
+		let score = |ms, pending| pibd_peer_key(Some((ms, now)), pending, now);
+		assert!(score(120, 2) > score(500, 0));
+		assert!(pibd_peer_key(None, 0, now) < score(100, 0));
+		assert!(pibd_peer_key(None, 1, now) > score(1_000, 0));
+		assert!(pibd_peer_key(None, 1, now) < pibd_peer_key(None, 2, now));
+		assert!(score(200, 0) < score(100, 1));
+		assert!(score(15, 4) < score(1_000, 0));
+		let old = now - Duration::seconds(pibd_params::SEGMENT_REQUEST_TIMEOUT_SECS * 4 + 1);
+		assert!(pibd_peer_key(Some((1, old)), 1, now) > score(200, 0));
 	}
 }

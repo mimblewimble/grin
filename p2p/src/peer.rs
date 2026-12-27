@@ -570,6 +570,16 @@ impl ChainAdapter for TrackingAdapter {
 		self.adapter.headers_received(bh, peer_info)
 	}
 
+	fn headers_received_chunk(
+		&self,
+		bh: &[core::BlockHeader],
+		remaining: u64,
+		peer_info: &PeerInfo,
+	) -> Result<bool, chain::Error> {
+		self.adapter
+			.headers_received_chunk(bh, remaining, peer_info)
+	}
+
 	fn locate_headers(&self, locator: &[Hash]) -> Result<Vec<core::BlockHeader>, chain::Error> {
 		self.adapter.locate_headers(locator)
 	}

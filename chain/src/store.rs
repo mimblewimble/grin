@@ -145,14 +145,6 @@ impl ChainStore {
 		self.get_block_header(&header.prev_hash)
 	}
 
-	/// Get previous header without deserializing the proof nonces
-	pub fn get_previous_header_skip_proof(
-		&self,
-		header: &BlockHeader,
-	) -> Result<BlockHeader, Error> {
-		self.get_block_header_skip_proof(&header.prev_hash)
-	}
-
 	/// Get block header.
 	pub fn get_block_header(&self, h: &Hash) -> Result<BlockHeader, Error> {
 		option_to_not_found(
@@ -375,15 +367,6 @@ impl<'a> Batch<'a> {
 		self.get_block_header(&header.prev_hash)
 	}
 
-	/// Get the previous header, without deserializing the full PoW Proof (or the ability to derive the
-	/// block hash, this is used for the difficulty iterator).
-	pub fn get_previous_header_skip_proof(
-		&self,
-		header: &BlockHeader,
-	) -> Result<BlockHeader, Error> {
-		self.get_block_header_skip_proof(&header.prev_hash)
-	}
-
 	/// Get block header.
 	pub fn get_block_header(&self, h: &Hash) -> Result<BlockHeader, Error> {
 		option_to_not_found(
@@ -489,53 +472,53 @@ impl<'a> Batch<'a> {
 	}
 }
 
+enum HeaderSource<'a> {
+	Store(Arc<ChainStore>),
+	Reader(store::BatchReader<'a>),
+}
+
 /// An iterator on blocks, from latest to earliest, specialized to return
 /// information pertaining to block difficulty calculation (timestamp and
 /// previous difficulties). Mostly used by the consensus next difficulty
 /// calculation.
 pub struct DifficultyIter<'a> {
-	start: Hash,
-	store: Option<Arc<ChainStore>>,
-	batch: Option<Batch<'a>>,
-
-	// maintain state for both the "next" header in this iteration
-	// and its previous header in the chain ("next next" in the iteration)
-	// so we effectively read-ahead as we iterate through the chain back
-	// toward the genesis block (while maintaining current state)
-	header: Option<BlockHeader>,
+	source: HeaderSource<'a>,
+	next_hash: Option<Hash>,
 	prev_header: Option<BlockHeader>,
-	prev_header_hash: Option<Hash>,
 }
 
 impl<'a> DifficultyIter<'a> {
 	/// Build a new iterator using the provided chain store and starting from
 	/// the provided block hash.
-	pub fn from<'b>(start: Hash, store: Arc<ChainStore>) -> DifficultyIter<'b> {
-		DifficultyIter {
-			start,
-			store: Some(store),
-			batch: None,
-			header: None,
+	pub fn from(start: Hash, store: Arc<ChainStore>) -> Self {
+		Self::new(start, HeaderSource::Store(store))
+	}
+
+	pub(crate) fn from_writer(start: Hash, batch: &'a mut Batch<'_>) -> Result<Self, Error> {
+		let reader = batch.db.reader(Some(BLOCK_HEADER_PREFIX))?;
+		Ok(Self::new(start, HeaderSource::Reader(reader)))
+	}
+
+	fn new(start: Hash, source: HeaderSource<'a>) -> Self {
+		Self {
+			source,
+			next_hash: Some(start),
 			prev_header: None,
-			prev_header_hash: None,
 		}
 	}
 
-	/// Build a new iterator using the provided chain store batch and starting from
-	/// the provided block hash.
-	pub fn from_batch(start: Hash, batch: Batch<'_>) -> DifficultyIter<'_> {
-		DifficultyIter {
-			start,
-			store: None,
-			batch: Some(batch),
-			header: None,
-			prev_header: None,
-			prev_header_hash: None,
+	fn header(&self, hash: &Hash) -> Option<BlockHeader> {
+		match &self.source {
+			HeaderSource::Store(store) => store.get_block_header_skip_proof(hash).ok(),
+			HeaderSource::Reader(reader) => reader
+				.get_ser(hash.as_ref(), DeserializationMode::SkipPow)
+				.ok()
+				.flatten(),
 		}
 	}
 }
 
-impl<'a> Iterator for DifficultyIter<'a> {
+impl Iterator for DifficultyIter<'_> {
 	type Item = HeaderDifficultyInfo;
 
 	fn next(&mut self) -> Option<Self::Item> {
@@ -545,56 +528,22 @@ impl<'a> Iterator for DifficultyIter<'a> {
 		// Items returned by this iterator cannot be expected to correctly
 		// calculate their own hash - This iterator is purely for iterating through
 		// difficulty information
-		let (cur_header, cur_header_hash) = if self.header.is_none() {
-			if let Some(ref batch) = self.batch {
-				(
-					batch.get_block_header_skip_proof(&self.start).ok(),
-					Some(self.start),
-				)
-			} else if let Some(ref store) = self.store {
-				(
-					store.get_block_header_skip_proof(&self.start).ok(),
-					Some(self.start),
-				)
-			} else {
-				(None, None)
-			}
-		} else {
-			(self.prev_header.clone(), self.prev_header_hash)
-		};
+		let hash = self.next_hash.take()?;
+		let header = self.prev_header.take().or_else(|| self.header(&hash))?;
+		self.prev_header = self.header(&header.prev_hash);
+		self.next_hash = self.prev_header.as_ref().map(|_| header.prev_hash);
+		let prev_difficulty = self
+			.prev_header
+			.as_ref()
+			.map_or(Difficulty::zero(), |prev| prev.total_difficulty());
 
-		self.header = cur_header;
-
-		// If we have a header we can do this iteration.
-		// Otherwise we are done.
-		if let Some(header) = self.header.clone() {
-			if let Some(ref batch) = self.batch {
-				self.prev_header = batch.get_previous_header_skip_proof(&header).ok();
-			} else if let Some(ref store) = self.store {
-				self.prev_header = store.get_previous_header_skip_proof(&header).ok();
-			} else {
-				self.prev_header = None;
-			}
-
-			self.prev_header_hash = Some(header.prev_hash);
-
-			let prev_difficulty = self
-				.prev_header
-				.clone()
-				.map_or(Difficulty::zero(), |x| x.total_difficulty());
-			let difficulty = header.total_difficulty() - prev_difficulty;
-			let scaling = header.pow.secondary_scaling;
-
-			Some(HeaderDifficultyInfo::new(
-				cur_header_hash,
-				header.timestamp.timestamp() as u64,
-				difficulty,
-				scaling,
-				header.pow.is_secondary(),
-			))
-		} else {
-			None
-		}
+		Some(HeaderDifficultyInfo::new(
+			Some(hash),
+			header.timestamp.timestamp() as u64,
+			header.total_difficulty() - prev_difficulty,
+			header.pow.secondary_scaling,
+			header.pow.is_secondary(),
+		))
 	}
 }
 

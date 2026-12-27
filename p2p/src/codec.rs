@@ -278,3 +278,42 @@ fn decode_message(
 	};
 	Ok(c)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::core::core::BlockHeader;
+	use crate::core::{global, ser};
+	use crate::msg::Headers;
+	use std::io::Write;
+	use std::net::TcpListener;
+
+	#[test]
+	fn bad_header_pow() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let codec = |headers| {
+			let version = ProtocolVersion::local();
+			let body = ser::ser_vec(&Headers { headers }, version).unwrap();
+			let mut bytes =
+				ser::ser_vec(&MsgHeader::new(Type::Headers, body.len() as u64), version).unwrap();
+			bytes.extend(body);
+			let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+			let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+			let (receiver, _) = listener.accept().unwrap();
+			sender.write_all(&bytes).unwrap();
+			Codec::new(version, receiver)
+		};
+		assert!(matches!(
+			codec(vec![BlockHeader::default()]).read().0,
+			Err(Error::Serialization(ser::Error::CorruptedData))
+		));
+		let header = crate::core::pow::mine_genesis_block().unwrap().header;
+		let mut codec = codec(vec![header; HEADER_BATCH_SIZE + 1]);
+		for (count, remaining) in [(HEADER_BATCH_SIZE, 1), (1, 0)] {
+			let Message::Headers(data) = codec.read().0.unwrap() else {
+				panic!("expected header chunk");
+			};
+			assert_eq!((data.headers.len(), data.remaining), (count, remaining));
+		}
+	}
+}

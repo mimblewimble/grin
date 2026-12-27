@@ -694,7 +694,37 @@ pub struct Batch<'a> {
 	tx_counter: Option<TxCounter>,
 }
 
+/// Read from the write transaction without a child transaction
+pub struct BatchReader<'a> {
+	db: Database<Bytes, Bytes>,
+	read: &'a RoTxn<'a, WithoutTls>,
+	version: ProtocolVersion,
+}
+
+impl BatchReader<'_> {
+	/// Read and deserialize a batch value
+	pub fn get_ser<T: ser::Readable>(
+		&self,
+		key: &[u8],
+		mode: DeserializationMode,
+	) -> Result<Option<T>, Error> {
+		self.db
+			.get(self.read, key)?
+			.map(|mut bytes| ser::deserialize(&mut bytes, self.version, mode).map_err(From::from))
+			.transpose()
+	}
+}
+
 impl<'a> Batch<'a> {
+	/// Borrow the writer exclusively to prevent nested iterators
+	pub fn reader(&mut self, db_key: Option<u8>) -> Result<BatchReader<'_>, Error> {
+		Ok(BatchReader {
+			db: *self.store.get_db(db_key)?,
+			read: &self.write,
+			version: self.protocol_version(),
+		})
+	}
+
 	/// Creates a new batch for provided store.
 	pub fn new(store: &'a Store) -> Result<Batch<'a>, Error> {
 		let tx_counter = store.enter_tx();

@@ -596,6 +596,10 @@ enum_from_primitive! {
 
 #[derive(Clone, Debug)]
 pub struct PeerLiveInfo {
+	/// Last PIHD response time or timeout in milliseconds and its timestamp
+	pub pihd_response: Option<(i64, DateTime<Utc>)>,
+	/// Last PIBD response time in ms and receipt timestamp, recorded when queued
+	pub pibd_response: Option<(i64, DateTime<Utc>)>,
 	pub total_difficulty: Difficulty,
 	pub height: u64,
 	pub last_seen: DateTime<Utc>,
@@ -617,6 +621,8 @@ pub struct PeerInfo {
 impl PeerLiveInfo {
 	pub fn new(difficulty: Difficulty) -> PeerLiveInfo {
 		PeerLiveInfo {
+			pihd_response: None,
+			pibd_response: None,
 			total_difficulty: difficulty,
 			height: 0,
 			first_seen: Utc::now(),
@@ -768,6 +774,16 @@ pub trait ChainAdapter: Sync + Send {
 		bh: &[core::BlockHeader],
 		peer_info: &PeerInfo,
 	) -> Result<bool, chain::Error>;
+
+	/// Receive a decoded chunk, preserving the end of the wire response
+	fn headers_received_chunk(
+		&self,
+		bh: &[core::BlockHeader],
+		_remaining: u64,
+		peer_info: &PeerInfo,
+	) -> Result<bool, chain::Error> {
+		self.headers_received(bh, peer_info)
+	}
 
 	/// Finds a list of block headers based on the provided locator. Tries to
 	/// identify the common chain and gets the headers that follow it

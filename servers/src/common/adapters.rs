@@ -50,7 +50,7 @@ use crate::util::secp::pedersen::RangeProof;
 use crate::util::OneTime;
 use chrono::prelude::*;
 use chrono::Duration;
-use grin_chain::types::{PIBDSegment, QueuedPIBDSegment};
+use grin_chain::types::{PIBDSegment, PIHDHeaderSegmentContainer, QueuedPIBDSegment};
 use rand::prelude::*;
 use std::ops::Range;
 
@@ -59,14 +59,26 @@ const BITMAP_SEGMENT_HEIGHT_RANGE: Range<u8> = 9..14;
 const OUTPUT_SEGMENT_HEIGHT_RANGE: Range<u8> = 11..16;
 const RANGEPROOF_SEGMENT_HEIGHT_RANGE: Range<u8> = 7..12;
 const WORKER_CHANNEL_BUFFER_SIZE: usize = 64;
-const MAX_CACHED_PIHD_HEADER_SEGMENTS: usize = 16;
+const MAX_PIHD_SEGMENTS_PER_BATCH: u64 = 8;
 const PIHD_HEADER_CACHE_LOOKAHEAD_SEGMENTS: u64 = chain::pihd_params::MAX_IN_FLIGHT_SEGMENTS as u64;
 const HEADER_SEGMENT_REQUEST_WINDOW_SECS: i64 = 60;
 const MAX_HEADER_SEGMENT_REQUESTS_PER_WINDOW: usize = 500;
 
+fn sync_pihd_batch(
+	headers: &[BlockHeader],
+	first_len: usize,
+	mut sync: impl FnMut(&[BlockHeader]) -> Result<Option<chain::Tip>, chain::Error>,
+) -> Result<Option<chain::Tip>, chain::Error> {
+	match sync(headers) {
+		// Retry the first segment before rejecting its peer
+		Err(_) if headers.len() > first_len => sync(&headers[..first_len]),
+		result => result,
+	}
+}
+
 #[derive(Clone)]
 struct PihdHeaderSegmentCacheEntry {
-	id: SegmentIdentifier,
+	request: PIHDHeaderSegmentContainer,
 	headers: Vec<BlockHeader>,
 	peer_info: PeerInfo,
 }
@@ -328,27 +340,101 @@ where
 		bhs: &[BlockHeader],
 		peer_info: &PeerInfo,
 	) -> Result<bool, chain::Error> {
+		self.headers_received_chunk(bhs, 0, peer_info)
+	}
+
+	fn headers_received_chunk(
+		&self,
+		bhs: &[BlockHeader],
+		remaining: u64,
+		peer_info: &PeerInfo,
+	) -> Result<bool, chain::Error> {
 		info!(
 			"Received {} block headers from {}",
 			bhs.len(),
 			peer_info.addr
 		);
-
-		if bhs.is_empty() {
+		let mut pending = self.sync_state.legacy_header_request();
+		let Some(request) = pending
+			.as_mut()
+			.filter(|r| r.peer_addr == peer_info.addr.0 && !r.complete)
+		else {
+			return Ok(true);
+		};
+		let SyncStatus::HeaderSync {
+			sync_head,
+			sync_mode: HeaderSyncMode::Legacy,
+			..
+		} = self.sync_state.status()
+		else {
+			return Ok(true);
+		};
+		let Some(last) = bhs.last() else {
+			*pending = None;
 			return Ok(false);
+		};
+		// Ignore a first chunk that does not follow a requested locator.
+		if request.last_chunk.is_none() && !request.locator.contains(&bhs[0].prev_hash) {
+			return Ok(true);
 		}
-
-		// Read our sync_head if we are in header_sync.
-		// If not then we can ignore this batch of headers.
-		let sync_head = match self.sync_state.status() {
-			SyncStatus::HeaderSync { sync_head, .. } => sync_head,
-			_ => {
-				debug!("headers_received: ignoring as not in header_sync");
-				return Ok(true);
+		if let Some((previous, _)) = request.last_chunk {
+			if previous.height.checked_add(1) != Some(bhs[0].height)
+				|| bhs[0].prev_hash != previous.last_block_h
+			{
+				*pending = None;
+				return Ok(false);
+			}
+		}
+		let missing = match self
+			.chain()
+			.store()
+			.get_block_header_skip_proof(&last.hash())
+		{
+			Ok(_) => false,
+			Err(crate::store::Error::NotFoundErr(_)) => true,
+			Err(e) => {
+				*pending = None;
+				return Err(e.into());
 			}
 		};
-
-		self.process_header_batch(bhs, sync_head)
+		// Legacy header PoW has already been checked by the reader.
+		match self.chain().sync_block_headers(
+			bhs,
+			sync_head,
+			chain::Options::SYNC | chain::Options::POW_VERIFIED_ON_READ,
+		) {
+			Ok(head) => {
+				if !missing
+					&& request.last_chunk.is_none()
+					&& head.is_none_or(|head| head == sync_head)
+				{
+					return Ok(true);
+				}
+				if let Some(head) = head {
+					self.sync_state.update_header_sync(sync_head, head);
+				}
+				request.new_headers |= missing;
+				request.complete = remaining == 0;
+				request.last_chunk = Some((last.into(), Utc::now()));
+				Ok(true)
+			}
+			Err(e) => {
+				debug!("Block headers refused by chain: {:?}", e);
+				let bad = e.is_bad_data();
+				if bad
+					|| !matches!(
+						e,
+						chain::Error::StoreErr(crate::store::Error::NotFoundErr(_), _)
+					) {
+					*pending = None;
+				}
+				if bad {
+					Ok(false)
+				} else {
+					Err(e)
+				}
+			}
+		}
 	}
 
 	fn locate_headers(&self, locator: &[Hash]) -> Result<Vec<BlockHeader>, chain::Error> {
@@ -667,11 +753,11 @@ where
 		if id.height != p2p::PIHD_HEADER_SEGMENT_HEIGHT {
 			return Ok(self.reject_bad_header_segment(peer_info, "invalid PIHD segment height"));
 		}
-		let target_height = match self
+		let request = match self
 			.sync_state
-			.pihd_header_segment_target_height(id, peer_info.addr.0)
+			.pihd_header_segment_request(id, peer_info.addr.0)
 		{
-			Some(height) => height,
+			Some(request) => request,
 			None => {
 				debug!(
 					"ignoring unsolicited PIHD header segment {:?} from {}",
@@ -681,6 +767,10 @@ where
 				return Ok(HeaderSegmentAcceptance::Accepted);
 			}
 		};
+		if request.responded {
+			return Ok(HeaderSegmentAcceptance::Accepted);
+		}
+		let target_height = request.target_height;
 		let expected_first_height = match p2p::pihd_header_segment_start_height(id) {
 			Some(height) => height,
 			None => {
@@ -692,8 +782,7 @@ where
 				"rejecting empty PIHD header segment {:?} from {}",
 				id, peer_info.addr
 			);
-			self.sync_state
-				.reject_pihd_header_segment_from(id, peer_info.addr.0);
+			self.sync_state.reject_pihd_header_segment_from(&request);
 			return Ok(HeaderSegmentAcceptance::Accepted);
 		}
 		if headers[0].height != expected_first_height {
@@ -707,9 +796,8 @@ where
 				return Ok(self.reject_bad_header_segment(peer_info, "invalid PIHD segment chain"));
 			}
 		}
-		let live_target_height = target_height.min(peer_info.height());
 		let expected_last_height = match p2p::pihd_header_segment_end_height(id) {
-			Some(height) => height.min(live_target_height),
+			Some(height) => height.min(target_height),
 			None => {
 				return Ok(self.reject_bad_header_segment(peer_info, "invalid PIHD segment index"));
 			}
@@ -727,32 +815,15 @@ where
 				headers.last().map(|header| header.height).unwrap_or(0),
 				expected_last_height
 			);
-			self.sync_state
-				.reject_pihd_header_segment_from(id, peer_info.addr.0);
+			self.sync_state.reject_pihd_header_segment_from(&request);
 			return Ok(HeaderSegmentAcceptance::Accepted);
 		}
-		let sync_head = match self.sync_state.status() {
-			SyncStatus::HeaderSync { sync_head, .. } => sync_head,
-			_ => return Ok(HeaderSegmentAcceptance::Accepted),
-		};
+		self.cache_pihd_header_segment(request, headers, peer_info);
 
-		self.cache_pihd_header_segment(id, headers, peer_info, sync_head);
-
-		match self.process_ready_pihd_header_segments()? {
-			Some(bad_peer) if bad_peer.addr == peer_info.addr => {
-				Ok(self.reject_bad_header_segment(peer_info, "invalid PIHD headers"))
-			}
-			Some(bad_peer) => {
-				if let Err(e) = self
-					.peers()
-					.ban_peer(bad_peer.addr, p2p::types::ReasonForBan::BadBlockHeader)
-				{
-					error!("failed to ban peer {}: {:?}", bad_peer.addr, e);
-				}
-				Ok(HeaderSegmentAcceptance::Accepted)
-			}
-			None => Ok(HeaderSegmentAcceptance::Accepted),
-		}
+		self.tx
+			.send(NetAdapterWorkerMessage::PIHDReady)
+			.map_err(|_| chain::Error::SyncError("PIHD worker disconnected".into()))?;
+		Ok(HeaderSegmentAcceptance::Accepted)
 	}
 }
 
@@ -768,9 +839,13 @@ where
 		tx_pool: Arc<RwLock<pool::TransactionPool<B, P>>>,
 		config: ServerConfig,
 		hooks: Vec<Box<dyn NetEvents + Send + Sync>>,
-	) -> Self {
+	) -> Arc<Self>
+	where
+		B: 'static,
+		P: 'static,
+	{
 		let (tx, rx) = mpsc::sync_channel(WORKER_CHANNEL_BUFFER_SIZE);
-		let adapter = NetToChainAdapter {
+		let adapter = Arc::new(NetToChainAdapter {
 			sync_state,
 			chain: Arc::downgrade(&chain),
 			tx_pool,
@@ -781,32 +856,70 @@ where
 			pihd_header_cache_anchor: RwLock::new(None),
 			header_segment_requests: RwLock::new(HashMap::new()),
 			tx,
-		};
+		});
 		adapter.spawn_net_adapter_worker(Arc::downgrade(&chain), rx);
 		adapter
 	}
 
+	// Finish pending writes before releasing the database lock
+	pub(crate) fn stop_worker(&self) {
+		let (tx, rx) = mpsc::channel();
+		if self.tx.send(NetAdapterWorkerMessage::Stop(tx)).is_ok() {
+			let _ = rx.recv();
+		}
+	}
+
 	/// Handle network adapter messages at separate thread.
 	fn spawn_net_adapter_worker(
-		&self,
+		self: &Arc<Self>,
 		chain: Weak<chain::Chain>,
 		rx: mpsc::Receiver<NetAdapterWorkerMessage>,
-	) {
+	) where
+		B: 'static,
+		P: 'static,
+	{
+		let adapter = Arc::downgrade(self);
 		let sync_state = self.sync_state.clone();
 		thread::Builder::new()
-			.name("pibd_receive".to_string())
+			.name("segment_receive".to_string())
 			.spawn(move || {
 				while let Ok(msg) = rx.recv() {
 					match msg {
+						NetAdapterWorkerMessage::Stop(done) => {
+							let _ = done.send(());
+							break;
+						}
+						NetAdapterWorkerMessage::PIHDReady => {
+							let Some(adapter) = adapter.upgrade() else {
+								break;
+							};
+							let Some(chain) = chain.upgrade() else { break };
+							match catch_unwind(AssertUnwindSafe(|| {
+								adapter.process_ready_pihd_header_segments(&chain)
+							})) {
+								Ok(Ok(())) => {}
+								Ok(Err(e)) => error!("PIHD segment processing failed: {}", e),
+								Err(_) => {
+									error!("PIHD segment processing panicked");
+									sync_state.clear_pihd_header_segments();
+								}
+							}
+						}
 						NetAdapterWorkerMessage::PIBDSegment(s) => {
 							let segment_id = s.segment.segment_id();
 							let peer_addr = s.peer_addr;
+							let archive_hash = s.archive_hash;
 							let res = catch_unwind(AssertUnwindSafe(|| {
 								sync_state.process_queued_pibd_segment(&chain, s)
 							}));
 							match res {
 								Ok(Ok(())) => {}
 								Ok(Err(e)) => {
+									sync_state.remove_pibd_segment_for_archive(
+										&segment_id,
+										peer_addr,
+										archive_hash,
+									);
 									error!(
 										"PIBD segment processing failed for {:?}: {}",
 										segment_id, e
@@ -875,60 +988,54 @@ where
 			);
 			return Ok(false);
 		}
-		let archive_hash = if let Some(hash) = self
-			.sync_state
-			.get_pibd_segment_archive_hash(&segment_id, peer_info.addr.0)
-		{
-			hash
-		} else {
+		let archive_hash = match segment {
+			PIBDSegment::Bitmap(hash, ..)
+			| PIBDSegment::Output(hash, ..)
+			| PIBDSegment::RangeProof(hash, ..)
+			| PIBDSegment::Kernel(hash, ..) => hash,
+		};
+		let Some(request) =
+			self.sync_state
+				.claim_pibd_segment(&segment_id, peer_info.addr.0, archive_hash)
+		else {
 			debug!(
 				"ignoring unsolicited PIBD segment {:?} from {}",
 				segment_id, peer_info.addr
 			);
 			return Ok(true);
 		};
+		let received = Utc::now();
+		let response_ms = (received - request.request_time).num_milliseconds();
 		let queued = QueuedPIBDSegment {
 			peer_addr: peer_info.addr.0,
 			archive_hash,
 			segment,
 		};
-		match self
+		if let Err(err) = self
 			.tx
 			.try_send(NetAdapterWorkerMessage::PIBDSegment(queued))
 		{
-			Ok(()) => {
-				self.sync_state.remove_pibd_segment_for_archive(
-					&segment_id,
-					peer_info.addr.0,
-					archive_hash,
-				);
-				Ok(true)
-			}
-			Err(mpsc::TrySendError::Full(NetAdapterWorkerMessage::PIBDSegment(queued))) => {
-				warn!(
+			self.sync_state.remove_pibd_segment_for_archive(
+				&segment_id,
+				peer_info.addr.0,
+				archive_hash,
+			);
+			match err {
+				mpsc::TrySendError::Full(_) => warn!(
 					"PIBD receive queue full, dropping segment {:?} from {}",
 					segment_id, peer_info.addr
-				);
-				self.sync_state.remove_pibd_segment_for_archive(
-					&segment_id,
-					queued.peer_addr,
-					queued.archive_hash,
-				);
-				Ok(true)
+				),
+				mpsc::TrySendError::Disconnected(_) => {
+					error!("PIBD receive queue disconnected");
+					self.sync_state.set_sync_error(chain::Error::SyncError(
+						"PIBD receive queue disconnected".to_owned(),
+					));
+				}
 			}
-			Err(mpsc::TrySendError::Disconnected(NetAdapterWorkerMessage::PIBDSegment(queued))) => {
-				error!("PIBD receive queue disconnected");
-				self.sync_state.remove_pibd_segment_for_archive(
-					&segment_id,
-					queued.peer_addr,
-					queued.archive_hash,
-				);
-				self.sync_state.set_sync_error(chain::Error::SyncError(
-					"PIBD receive queue disconnected".to_owned(),
-				));
-				Ok(true)
-			}
+		} else if response_ms >= 0 {
+			peer_info.live_info.write().pibd_response = Some((response_ms, received));
 		}
+		Ok(true)
 	}
 
 	fn header_segment_request_allowed(&self, peer_addr: SocketAddr) -> bool {
@@ -947,90 +1054,65 @@ where
 		true
 	}
 
-	fn process_header_batch(
-		&self,
-		headers: &[BlockHeader],
-		sync_head: chain::Tip,
-	) -> Result<bool, chain::Error> {
-		match self
-			.chain()
-			.sync_block_headers(headers, sync_head, chain::Options::SYNC)
-		{
-			Ok(sync_head) => {
-				if let Some(sync_head) = sync_head {
-					self.sync_state.update_header_sync(sync_head);
-				}
-				Ok(true)
-			}
-			Err(e) => {
-				debug!("Block headers refused by chain: {:?}", e);
-				if e.is_bad_data() {
-					Ok(false)
-				} else {
-					Err(e)
-				}
-			}
-		}
-	}
-
 	fn cache_pihd_header_segment(
 		&self,
-		id: SegmentIdentifier,
+		mut request: PIHDHeaderSegmentContainer,
 		headers: &[BlockHeader],
 		peer_info: &PeerInfo,
-		sync_head: chain::Tip,
 	) {
-		self.prune_pihd_header_cache(sync_head);
+		let received = Utc::now();
+		let response_ms = (received - request.request_time).num_milliseconds();
+		let mut cache = self.pihd_header_cache.write();
+		let sync_head = match self.sync_state.status() {
+			SyncStatus::HeaderSync {
+				sync_head,
+				sync_mode: HeaderSyncMode::Pihd,
+				..
+			} => sync_head,
+			_ => return,
+		};
+		// Anchor the cache generation before accepting the response
+		self.prune_pihd_header_cache(sync_head, &mut cache);
+		if !self.sync_state.mark_pihd_header_segment_responded(&request) {
+			return;
+		}
+		// Ignore negative times after clock adjustments
+		if response_ms >= 0 {
+			peer_info.live_info.write().pihd_response = Some((response_ms, received));
+		}
+		request.responded = true;
+		let id = request.identifier;
 
 		let next_idx = p2p::types::next_pihd_header_segment_idx(sync_head.height);
-		if id.idx < next_idx {
-			self.sync_state
-				.remove_pihd_header_segment(id, peer_info.addr.0);
-			return;
-		}
-		if id.idx > next_idx.saturating_add(PIHD_HEADER_CACHE_LOOKAHEAD_SEGMENTS) {
+		if id.idx < next_idx
+			|| id.idx > next_idx.saturating_add(PIHD_HEADER_CACHE_LOOKAHEAD_SEGMENTS)
+		{
 			debug!(
-				"dropping requested PIHD header segment {:?} from {} beyond current lookahead window",
+				"dropping PIHD header segment {:?} from {} outside the cache window",
 				id, peer_info.addr
 			);
-			self.sync_state
-				.remove_pihd_header_segment(id, peer_info.addr.0);
+			self.sync_state.remove_pihd_header_segment(&request);
 			return;
 		}
 
-		let mut cache = self.pihd_header_cache.write();
-		if cache.iter().any(|entry| entry.id == id) {
+		if let Some(pos) = cache
+			.iter()
+			.position(|entry| entry.request.identifier == id)
+		{
+			let replaced = cache.remove(pos);
 			self.sync_state
-				.mark_pihd_header_segment_responded(id, peer_info.addr.0);
-			return;
-		}
-		if cache.len() >= MAX_CACHED_PIHD_HEADER_SEGMENTS {
-			cache.sort_by_key(|entry| entry.id.idx);
-			if let Some(pos) = cache.iter().rposition(|entry| entry.id.idx != next_idx) {
-				let evicted = cache.remove(pos);
-				self.sync_state
-					.remove_pihd_header_segment(evicted.id, evicted.peer_info.addr.0);
-			} else {
-				debug!(
-					"dropping requested PIHD header segment {:?} from {} under cache pressure",
-					id, peer_info.addr
-				);
-				self.sync_state
-					.remove_pihd_header_segment(id, peer_info.addr.0);
-				return;
-			}
+				.remove_pihd_header_segment(&replaced.request);
 		}
 		cache.push(PihdHeaderSegmentCacheEntry {
-			id,
+			request,
 			headers: headers.to_vec(),
 			peer_info: peer_info.clone(),
 		});
-		self.sync_state
-			.mark_pihd_header_segment_responded(id, peer_info.addr.0);
 	}
 
-	fn process_ready_pihd_header_segments(&self) -> Result<Option<PeerInfo>, chain::Error> {
+	fn process_ready_pihd_header_segments(&self, chain: &chain::Chain) -> Result<(), chain::Error> {
 		loop {
+			let mut cache = self.pihd_header_cache.write();
 			let sync_head = match self.sync_state.status() {
 				SyncStatus::HeaderSync {
 					sync_head,
@@ -1038,61 +1120,110 @@ where
 					..
 				} => sync_head,
 				_ => {
-					self.clear_pihd_header_cache();
-					return Ok(None);
+					self.clear_pihd_header_cache(&mut cache);
+					return Ok(());
 				}
 			};
-			self.prune_pihd_header_cache(sync_head);
+			self.prune_pihd_header_cache(sync_head, &mut cache);
 
 			let next_id = SegmentIdentifier {
 				height: p2p::PIHD_HEADER_SEGMENT_HEIGHT,
 				idx: p2p::types::next_pihd_header_segment_idx(sync_head.height),
 			};
-			let entry = {
-				let mut cache = self.pihd_header_cache.write();
-				match cache.iter().position(|entry| entry.id == next_id) {
-					Some(pos) => cache.remove(pos),
-					None => return Ok(None),
-				}
+			let mut entry = match cache
+				.iter()
+				.position(|entry| entry.request.identifier == next_id)
+			{
+				Some(pos) => cache.remove(pos),
+				None => return Ok(()),
 			};
 
-			let accepted = match self.process_header_batch(&entry.headers, sync_head) {
-				Ok(accepted) => accepted,
+			if !self
+				.sync_state
+				.pihd_header_segment_request(entry.request.identifier, entry.peer_info.addr.0)
+				.is_some_and(|r| r.request_id == entry.request.request_id)
+			{
+				continue;
+			}
+			let first_len = entry.headers.len();
+			for offset in 1..MAX_PIHD_SEGMENTS_PER_BATCH {
+				let last = entry.headers.last().unwrap();
+				let Some(other) = cache.iter().find(|other| {
+					other.request.identifier.idx == next_id.idx.saturating_add(offset)
+						&& last.height.checked_add(1) == Some(other.headers[0].height)
+						&& other.headers[0].prev_hash == last.hash()
+						&& self
+							.sync_state
+							.pihd_header_segment_request(
+								other.request.identifier,
+								other.peer_info.addr.0,
+							)
+							.is_some_and(|r| {
+								r.responded && r.request_id == other.request.request_id
+							})
+				}) else {
+					break;
+				};
+				entry.headers.extend_from_slice(&other.headers);
+			}
+			drop(cache);
+			// PoW is checked while decoding the header segment.
+			let opts = chain::Options::SYNC | chain::Options::POW_VERIFIED_ON_READ;
+			match sync_pihd_batch(&entry.headers, first_len, |headers| {
+				chain.sync_block_headers(headers, sync_head, opts)
+			}) {
+				Ok(head) => {
+					self.sync_state
+						.complete_pihd_header_segment(&entry.request, head);
+				}
+				Err(e @ chain::Error::StoreErr(crate::store::Error::NotFoundErr(_), _)) => {
+					self.sync_state
+						.reject_pihd_header_segment_from(&entry.request);
+					return Err(e);
+				}
 				Err(e) => {
 					debug!(
 						"PIHD header segment {:?} from {} did not connect cleanly: {:?}",
-						entry.id, entry.peer_info.addr, e
+						entry.request.identifier, entry.peer_info.addr, e
 					);
-					self.sync_state
-						.reject_pihd_header_segment_from(entry.id, entry.peer_info.addr.0);
-					return Err(e);
+					if !e.is_bad_data() {
+						self.sync_state.remove_pihd_header_segment(&entry.request);
+						return Err(e);
+					}
+					if self
+						.sync_state
+						.reject_pihd_header_segment_from(&entry.request)
+					{
+						let Some(peers) = self.peers.borrow().upgrade() else {
+							return Ok(());
+						};
+						if let Err(e) = peers.ban_peer(
+							entry.peer_info.addr,
+							p2p::types::ReasonForBan::BadBlockHeader,
+						) {
+							error!("failed to ban peer {}: {:?}", entry.peer_info.addr, e);
+						}
+					}
 				}
-			};
-			if !accepted {
-				self.sync_state
-					.reject_pihd_header_segment_from(entry.id, entry.peer_info.addr.0);
-				return Ok(Some(entry.peer_info));
 			}
-			self.sync_state
-				.remove_pihd_header_segment(entry.id, entry.peer_info.addr.0);
 		}
 	}
 
-	fn prune_pihd_header_cache(&self, sync_head: chain::Tip) {
+	fn prune_pihd_header_cache(
+		&self,
+		sync_head: chain::Tip,
+		cache: &mut Vec<PihdHeaderSegmentCacheEntry>,
+	) {
 		let next_idx = p2p::types::next_pihd_header_segment_idx(sync_head.height);
-		let max_idx = next_idx.saturating_add(PIHD_HEADER_CACHE_LOOKAHEAD_SEGMENTS);
+		let window = next_idx..=next_idx.saturating_add(PIHD_HEADER_CACHE_LOOKAHEAD_SEGMENTS);
 		let generation = self.sync_state.pihd_header_cache_generation();
-		let mut cache = self.pihd_header_cache.write();
 		let clear_cache = {
 			let mut anchor = self.pihd_header_cache_anchor.write();
-			let clear_cache = match anchor.as_ref() {
-				None => false,
-				Some(prev) => {
-					prev.generation != generation
-						|| sync_head.height < prev.height
-						|| (sync_head.height == prev.height && sync_head.last_block_h != prev.hash)
-				}
-			};
+			let clear_cache = anchor.as_ref().is_some_and(|prev| {
+				prev.generation != generation
+					|| sync_head.height < prev.height
+					|| (sync_head.height == prev.height && sync_head.last_block_h != prev.hash)
+			});
 			*anchor = Some(PihdHeaderCacheAnchor {
 				height: sync_head.height,
 				hash: sync_head.last_block_h,
@@ -1100,38 +1231,29 @@ where
 			});
 			clear_cache
 		};
-		if clear_cache {
-			for entry in cache.drain(..) {
-				self.sync_state
-					.remove_pihd_header_segment(entry.id, entry.peer_info.addr.0);
+		cache.retain(|entry| {
+			let keep = !clear_cache && window.contains(&entry.request.identifier.idx);
+			if !keep {
+				self.sync_state.remove_pihd_header_segment(&entry.request);
 			}
-		} else {
-			cache.retain(|entry| {
-				let keep = entry.id.idx >= next_idx && entry.id.idx <= max_idx;
-				if !keep {
-					self.sync_state
-						.remove_pihd_header_segment(entry.id, entry.peer_info.addr.0);
-				}
-				keep
-			});
-		}
+			keep
+		});
 	}
 
-	fn clear_pihd_header_cache(&self) {
-		self.pihd_header_cache.write().clear();
+	fn clear_pihd_header_cache(&self, cache: &mut Vec<PihdHeaderSegmentCacheEntry>) {
+		for entry in cache.drain(..) {
+			self.sync_state.remove_pihd_header_segment(&entry.request);
+		}
 		*self.pihd_header_cache_anchor.write() = None;
 	}
 
 	fn clear_stale_pihd_header_cache(&self) {
+		let mut cache = self.pihd_header_cache.write();
+		let mut anchor = self.pihd_header_cache_anchor.write();
 		let generation = self.sync_state.pihd_header_cache_generation();
-		let reset = self
-			.pihd_header_cache_anchor
-			.read()
-			.as_ref()
-			.map(|prev| prev.generation != generation)
-			.unwrap_or(false);
-		if reset {
-			self.clear_pihd_header_cache();
+		if matches!(&*anchor, Some(prev) if prev.generation != generation) {
+			cache.clear();
+			*anchor = None;
 		}
 	}
 
@@ -1578,4 +1700,20 @@ impl BlockChain for PoolToChainAdapter {
 			.get_block_sums(hash)
 			.map_err(|_| pool::PoolError::Other("failed to get block_sums".to_string()))
 	}
+}
+
+#[test]
+fn retry_pihd_batch_on_store_error() {
+	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+	let headers = [BlockHeader::default(), BlockHeader::default()];
+	let mut attempts = Vec::new();
+	let result = sync_pihd_batch(&headers, 1, |batch| {
+		attempts.push(batch.len());
+		match batch {
+			[_] => Ok(None),
+			_ => Err(crate::store::Error::LmdbErr("MDB_MAP_FULL".into()).into()),
+		}
+	});
+	assert_eq!(result, Ok(None));
+	assert_eq!(attempts, [2, 1]);
 }

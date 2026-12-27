@@ -188,20 +188,14 @@ impl SyncRunner {
 
 			// if syncing is needed
 			let head = unwrap_or_restart_loop!(self.chain.head());
-			let header_head = unwrap_or_restart_loop!(self.chain.header_head());
-
-			// "sync_head" allows us to sync against a large fork on the header chain
-			// we track this during an extended header sync
-			let sync_status = self.sync_state.status();
-
-			let sync_head = match sync_status {
-				SyncStatus::HeaderSync { sync_head, .. } => sync_head,
-				_ => header_head,
-			};
 
 			// run each sync stage, each of them deciding whether they're needed
 			// except for state sync that only runs if body sync return true (means txhashset is needed)
-			unwrap_or_restart_loop!(header_sync.check_run(sync_head));
+			unwrap_or_restart_loop!(header_sync.check_run());
+			let sync_head = match self.sync_state.status() {
+				SyncStatus::HeaderSync { sync_head, .. } => sync_head,
+				_ => unwrap_or_restart_loop!(self.chain.header_head()),
+			};
 
 			let mut check_state_sync = false;
 			match self.sync_state.status() {
@@ -215,7 +209,7 @@ impl SyncRunner {
 				| SyncStatus::TxHashsetDone => check_state_sync = true,
 				_ => {
 					// skip body sync if header chain is not synced.
-					if sync_head.height < highest_height {
+					if !header_sync.ready_for_body_sync(sync_head.height, highest_height) {
 						continue;
 					}
 
@@ -228,6 +222,7 @@ impl SyncRunner {
 			}
 
 			if check_state_sync {
+				let header_head = unwrap_or_restart_loop!(self.chain.header_head());
 				state_sync.check_run(&header_head, highest_height, self.stop_state.clone());
 			}
 		}
@@ -243,17 +238,17 @@ impl SyncRunner {
 
 		// Find a peer with greatest known difficulty.
 		// Consider all peers, both inbound and outbound.
-		// We will prioritize syncing against outbound peers exclusively when possible.
-		// But we do support syncing against an inbound peer if greater work than any outbound peers.
-		let max_diff = self
+		// Choose randomly among peers with the greatest work
+		let peers = self
 			.peers
-			.iter()
+			.try_iter()
+			.map_err(|e| chain::Error::SyncError(format!("peer snapshot: {:?}", e)))?;
+		let max_diff = peers
+			.clone()
 			.connected()
 			.max_difficulty()
 			.unwrap_or(Difficulty::zero());
-		let peer = self
-			.peers
-			.iter()
+		let peer = peers
 			.with_difficulty(|x| x >= max_diff)
 			.connected()
 			.choose_random();

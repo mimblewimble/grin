@@ -142,25 +142,35 @@ impl Peers {
 		Ok(peers.contains_key(&addr))
 	}
 
-	/// Iterator over our current peers.
-	/// This allows us to hide try_read_for() behind a cleaner interface.
-	/// PeersIter lets us chain various adaptors for convenience.
+	/// Snapshot peers, returning an empty iterator on lock timeout
 	pub fn iter(&self) -> PeersIter<impl Iterator<Item = Arc<Peer>>> {
-		let peers = match self.peers.try_read_for(LOCK_TIMEOUT) {
-			Some(peers) => peers.values().cloned().collect(),
-			None => {
-				error!("connected_peers: failed to get peers lock");
-				vec![]
+		self.try_iter().unwrap_or_else(|_| {
+			error!("iter: failed to get peers lock");
+			PeersIter {
+				iter: vec![].into_iter(),
 			}
-		};
-		PeersIter {
+		})
+	}
+
+	/// Return an error if the peer lock is busy
+	pub fn try_iter(&self) -> Result<PeersIter<std::vec::IntoIter<Arc<Peer>>>, Error> {
+		let peers = self
+			.peers
+			.try_read_for(LOCK_TIMEOUT)
+			.ok_or(Error::Internal)?;
+		let peers: Vec<_> = peers.values().cloned().collect();
+		Ok(PeersIter {
 			iter: peers.into_iter(),
-		}
+		})
 	}
 
 	/// Get a peer we're connected to by address.
 	pub fn get_connected_peer(&self, addr: PeerAddr) -> Option<Arc<Peer>> {
-		self.iter().connected().by_addr(addr)
+		let peers = self.peers.try_read_for(LOCK_TIMEOUT).or_else(|| {
+			error!("get_connected_peer: failed to get peers lock");
+			None
+		})?;
+		peers.get(&addr).filter(|peer| peer.is_connected()).cloned()
 	}
 
 	pub fn is_banned(&self, peer_addr: PeerAddr) -> bool {
@@ -486,18 +496,33 @@ impl Peers {
 
 	/// Disconnect a peer without banning it.
 	pub fn disconnect_peer(&self, peer_addr: PeerAddr, reason: &str) -> Result<(), Error> {
+		self.disconnect_peer_inner(peer_addr, None, reason)
+	}
+
+	/// Disconnect only the selected connection.
+	pub fn disconnect_peer_if_current(&self, peer: &Arc<Peer>, reason: &str) -> Result<(), Error> {
+		self.disconnect_peer_inner(peer.info.addr, Some(peer), reason)
+	}
+
+	fn disconnect_peer_inner(
+		&self,
+		addr: PeerAddr,
+		expected: Option<&Arc<Peer>>,
+		reason: &str,
+	) -> Result<(), Error> {
 		let mut peers = self.peers.try_write_for(LOCK_TIMEOUT).ok_or_else(|| {
 			error!("disconnect_peer: failed to get peers lock");
 			Error::PeerException
 		})?;
-		match peers.remove(&peer_addr) {
-			Some(peer) => {
-				warn!("disconnecting peer {} ({})", peer_addr, reason);
-				peer.stop(reason);
-				Ok(())
-			}
-			None => Ok(()),
+		if peers
+			.get(&addr)
+			.is_some_and(|p| expected.is_none_or(|e| Arc::ptr_eq(p, e)))
+		{
+			let peer = peers.remove(&addr).unwrap();
+			warn!("disconnecting peer {} ({})", addr, reason);
+			peer.stop(reason);
 		}
+		Ok(())
 	}
 
 	/// Whether this peer has been blocked.
@@ -684,7 +709,19 @@ impl ChainAdapter for Peers {
 		headers: &[core::BlockHeader],
 		peer_info: &PeerInfo,
 	) -> Result<bool, chain::Error> {
-		if !self.adapter.headers_received(headers, peer_info)? {
+		self.headers_received_chunk(headers, 0, peer_info)
+	}
+
+	fn headers_received_chunk(
+		&self,
+		headers: &[core::BlockHeader],
+		remaining: u64,
+		peer_info: &PeerInfo,
+	) -> Result<bool, chain::Error> {
+		if !self
+			.adapter
+			.headers_received_chunk(headers, remaining, peer_info)?
+		{
 			// if the peer sent us a block header that's intrinsically bad
 			// they are either mistaken or malevolent, both of which require a ban
 			self.ban_peer(peer_info.addr, ReasonForBan::BadBlockHeader)
@@ -936,6 +973,7 @@ impl NetAdapter for Peers {
 	}
 }
 
+#[derive(Clone)]
 pub struct PeersIter<I> {
 	iter: I,
 }
@@ -1033,5 +1071,24 @@ impl<I: Iterator<Item = Arc<Peer>>> PeersIter<I> {
 	/// Count the current (filtered) peers.
 	pub fn count(self) -> usize {
 		self.iter.count()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn peer_lock_timeout() {
+		crate::core::global::set_local_chain_type(crate::core::global::ChainTypes::Mainnet);
+		let dir = tempfile::tempdir().unwrap();
+		let peers = Peers::new(
+			PeerStore::new(dir.path().to_str().unwrap()).unwrap(),
+			Arc::new(crate::DummyAdapter {}),
+			P2PConfig::default(),
+		);
+		assert_eq!(peers.try_iter().unwrap().count(), 0);
+		let _guard = peers.peers.write();
+		assert!(peers.try_iter().is_err());
 	}
 }

@@ -19,7 +19,7 @@ use chrono::Duration;
 use grin_core::core::{OutputIdentifier, Segment, SegmentType, TxKernel};
 use grin_util::secp::pedersen::RangeProof;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Weak;
 
 use crate::core::core::hash::{Hash, Hashed, ZERO_HASH};
@@ -30,7 +30,7 @@ use crate::core::pow::Difficulty;
 use crate::core::ser::{self, PMMRIndexHashable, Readable, Reader, Writeable, Writer};
 use crate::error::Error;
 use crate::txhashset::BitmapChunk;
-use crate::util::{RwLock, RwLockWriteGuard};
+use crate::util::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 
 bitflags! {
 /// Options for block validation
@@ -43,6 +43,8 @@ bitflags! {
 		const SYNC = 0b0000_0010;
 		/// Block validation on a block we mined ourselves
 		const MINE = 0b0000_0100;
+		/// Only for headers decoded with verify_size on nodes using that verifier
+		const POW_VERIFIED_ON_READ = 0b0000_1000;
 	}
 }
 
@@ -276,6 +278,8 @@ const REJECTED_PIBD_PEER_THRESHOLD: u32 = 3;
 /// Container for pending PIHD header segment requests.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PIHDHeaderSegmentContainer {
+	/// Unique request attempt ID
+	pub request_id: u64,
 	/// Header segment identifier
 	pub identifier: SegmentIdentifier,
 	/// Time at which this request was made
@@ -291,7 +295,9 @@ pub struct PIHDHeaderSegmentContainer {
 impl PIHDHeaderSegmentContainer {
 	/// Return container with timestamp
 	pub fn new(identifier: SegmentIdentifier, peer_addr: SocketAddr, target_height: u64) -> Self {
+		static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 		Self {
+			request_id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
 			identifier,
 			request_time: Utc::now(),
 			responded: false,
@@ -299,6 +305,24 @@ impl PIHDHeaderSegmentContainer {
 			target_height,
 		}
 	}
+}
+
+/// Current legacy request and its accepted response chunks.
+pub struct LegacyHeaderRequest {
+	/// Selected peer.
+	pub peer_addr: SocketAddr,
+	/// Sync tip when the request was sent.
+	pub head: Tip,
+	/// Hashes sent with the request; a matching reply starts after one of them.
+	pub locator: Vec<Hash>,
+	/// Request time for peer-specific wait accounting.
+	pub requested_at: DateTime<Utc>,
+	/// Last accepted chunk and its arrival time.
+	pub last_chunk: Option<(Tip, DateTime<Utc>)>,
+	/// Whether the final chunk has been accepted.
+	pub complete: bool,
+	/// Accepted headers absent before validation, including partial responses.
+	pub new_headers: bool,
 }
 
 /// Current sync state. Encapsulates the current SyncStatus.
@@ -311,12 +335,15 @@ pub struct SyncState {
 	/// but it's currently the only place that makes the info
 	/// available where it will be needed (both in the adapter
 	/// and the sync loop)
-	requested_pibd_segments: RwLock<Vec<PIBDSegmentContainer>>,
+	// Keep received segments reserved until the worker finishes
+	requested_pibd_segments: RwLock<Vec<(PIBDSegmentContainer, bool)>>,
 	rejected_pibd_segments: RwLock<Vec<RejectedPIBDSegment>>,
 	rejected_pibd_peers: RwLock<Vec<RejectedPIBDPeer>>,
 	requested_pihd_header_segments: RwLock<Vec<PIHDHeaderSegmentContainer>>,
 	rejected_pihd_peers: RwLock<Vec<SocketAddr>>,
 	pihd_header_cache_generation: AtomicU64,
+	legacy_header_request: Mutex<Option<LegacyHeaderRequest>>,
+	header_sync_reset: AtomicBool,
 }
 
 impl Default for SyncState {
@@ -337,13 +364,26 @@ impl SyncState {
 			requested_pihd_header_segments: RwLock::new(vec![]),
 			rejected_pihd_peers: RwLock::new(vec![]),
 			pihd_header_cache_generation: AtomicU64::new(0),
+			legacy_header_request: Mutex::new(None),
+			header_sync_reset: AtomicBool::new(false),
 		}
 	}
 
 	/// Reset sync status to NoSync.
 	pub fn reset(&self) {
+		self.header_sync_reset.store(true, Ordering::Release);
 		self.clear_sync_error();
 		self.update(SyncStatus::NoSync);
+	}
+
+	/// Serialize the current legacy request and its response
+	pub fn legacy_header_request(&self) -> MutexGuard<'_, Option<LegacyHeaderRequest>> {
+		self.legacy_header_request.lock()
+	}
+
+	/// Observe an explicit reset even if a later status update overtook NoSync
+	pub fn take_header_sync_reset(&self) -> bool {
+		self.header_sync_reset.swap(false, Ordering::AcqRel)
 	}
 
 	/// Whether the current state matches any active syncing operation.
@@ -372,7 +412,35 @@ impl SyncState {
 			return false;
 		}
 
-		debug!("sync_state: sync_status: {:?} -> {:?}", *status, new_status,);
+		let is_pihd = |s| {
+			matches!(
+				s,
+				SyncStatus::HeaderSync {
+					sync_mode: HeaderSyncMode::Pihd,
+					..
+				}
+			)
+		};
+		if is_pihd(*status) && !is_pihd(new_status) {
+			self.clear_pihd_header_segments();
+		}
+		let is_progress = |s| {
+			matches!(
+				s,
+				SyncStatus::TxHashsetDownload(_)
+					| SyncStatus::TxHashsetPibd {
+						aborted: false,
+						errored: false,
+						..
+					}
+			)
+		};
+		if !(is_progress(*status)
+			&& is_progress(new_status)
+			&& std::mem::discriminant(&*status) == std::mem::discriminant(&new_status))
+		{
+			debug!("sync_state: sync_status: {:?} -> {:?}", *status, new_status);
+		}
 		*status = new_status;
 		true
 	}
@@ -390,17 +458,52 @@ impl SyncState {
 		}
 	}
 
-	/// Update sync_head if state is currently HeaderSync.
-	pub fn update_header_sync(&self, new_sync_head: Tip) {
-		let status: &mut SyncStatus = &mut self.current.write();
-		if let SyncStatus::HeaderSync { sync_head, .. } = status {
-			*sync_head = new_sync_head;
+	/// Update the legacy head only if it still matches
+	pub fn update_header_sync(&self, expected: Tip, new_sync_head: Tip) {
+		let mut status = self.current.write();
+		if let SyncStatus::HeaderSync {
+			sync_head,
+			sync_mode: HeaderSyncMode::Legacy,
+			..
+		} = &mut *status
+		{
+			if *sync_head == expected {
+				*sync_head = new_sync_head;
+			}
 		}
+	}
+
+	/// Update the mode and target, keeping the latest head
+	pub fn set_header_sync(
+		&self,
+		mut sync_head: Tip,
+		sync_mode: HeaderSyncMode,
+		highest_height: u64,
+		highest_diff: Difficulty,
+	) -> Tip {
+		let status = self.current.write();
+		if let SyncStatus::HeaderSync {
+			sync_head: current_head,
+			..
+		} = *status
+		{
+			sync_head = current_head;
+		}
+		self.update_with_guard(
+			SyncStatus::HeaderSync {
+				sync_head,
+				sync_mode,
+				highest_height,
+				highest_diff,
+			},
+			status,
+		);
+		sync_head
 	}
 
 	/// Update txhashset downloading progress
 	pub fn update_txhashset_download(&self, stats: TxHashsetDownloadStats) {
-		*self.current.write() = SyncStatus::TxHashsetDownload(stats);
+		self.update(SyncStatus::TxHashsetDownload(stats));
 	}
 
 	/// Update PIBD progress
@@ -414,22 +517,22 @@ impl SyncState {
 	) {
 		let leaves_required = pmmr::n_leaves(archive_header.output_mmr_size) * 2
 			+ pmmr::n_leaves(archive_header.kernel_mmr_size);
-		*self.current.write() = SyncStatus::TxHashsetPibd {
+		self.update(SyncStatus::TxHashsetPibd {
 			aborted,
 			errored,
 			completed_leaves,
 			leaves_required,
 			completed_to_height,
 			required_height: archive_header.height,
-		};
+		});
 	}
 
 	/// Update lightweight PIBD leaf progress for TUI/API display.
 	pub fn update_pibd_leaf_progress(&self, completed_leaves: u64, archive_header: &BlockHeader) {
 		let leaves_required = pmmr::n_leaves(archive_header.output_mmr_size) * 2
 			+ pmmr::n_leaves(archive_header.kernel_mmr_size);
-		let status: &mut SyncStatus = &mut self.current.write();
-		match status {
+		let mut status = self.current.write();
+		match &mut *status {
 			SyncStatus::TxHashsetPibd {
 				completed_leaves: current_completed_leaves,
 				leaves_required: current_leaves_required,
@@ -441,7 +544,7 @@ impl SyncState {
 				*required_height = archive_header.height;
 			}
 			_ => {
-				*status = SyncStatus::TxHashsetPibd {
+				let new_status = SyncStatus::TxHashsetPibd {
 					aborted: false,
 					errored: false,
 					completed_leaves,
@@ -449,6 +552,7 @@ impl SyncState {
 					completed_to_height: 0,
 					required_height: archive_header.height,
 				};
+				self.update_with_guard(new_status, status);
 			}
 		}
 	}
@@ -540,16 +644,14 @@ impl SyncState {
 	) {
 		debug!("sync_state: tracking PIBD request for {:?}", id);
 		let mut requested_segments = self.requested_pibd_segments.write();
-		if let Some(existing) = requested_segments.iter_mut().find(|i| &i.identifier == id) {
-			existing.request_time = Utc::now();
-			existing.last_peer = Some(peer_addr);
-			existing.archive_hash = archive_hash;
+		let request = PIBDSegmentContainer::new(id.clone(), Some(peer_addr), archive_hash);
+		if let Some(slot) = requested_segments
+			.iter_mut()
+			.find(|(r, _)| &r.identifier == id)
+		{
+			*slot = (request, false);
 		} else {
-			requested_segments.push(PIBDSegmentContainer::new(
-				id.clone(),
-				Some(peer_addr),
-				archive_hash,
-			));
+			requested_segments.push((request, false));
 		}
 	}
 
@@ -558,7 +660,7 @@ impl SyncState {
 		debug!("sync_state: removing PIBD request tracking for {:?}", id);
 		self.requested_pibd_segments
 			.write()
-			.retain(|i| &i.identifier != id);
+			.retain(|(i, _)| &i.identifier != id);
 	}
 
 	/// Remove segment from list only if it is still pending for the given peer.
@@ -570,7 +672,7 @@ impl SyncState {
 		);
 		self.requested_pibd_segments
 			.write()
-			.retain(|i| &i.identifier != id || i.last_peer != Some(peer_addr));
+			.retain(|(i, _)| &i.identifier != id || i.last_peer != Some(peer_addr));
 	}
 
 	/// Remove segment from list only if it is still pending for the given peer and archive.
@@ -586,22 +688,27 @@ impl SyncState {
 			peer_addr,
 			archive_hash
 		);
-		self.requested_pibd_segments.write().retain(|i| {
+		self.requested_pibd_segments.write().retain(|(i, _)| {
 			&i.identifier != id || i.last_peer != Some(peer_addr) || i.archive_hash != archive_hash
 		});
 	}
 
-	/// Return the archive hash for a pending request from the given peer.
-	pub fn get_pibd_segment_archive_hash(
+	/// Claim a response once before handing it to the worker
+	pub fn claim_pibd_segment(
 		&self,
 		id: &SegmentTypeIdentifier,
 		peer_addr: SocketAddr,
-	) -> Option<Hash> {
-		self.requested_pibd_segments
-			.read()
-			.iter()
-			.find(|i| &i.identifier == id && i.last_peer == Some(peer_addr))
-			.map(|i| i.archive_hash)
+		archive_hash: Hash,
+	) -> Option<PIBDSegmentContainer> {
+		let mut requests = self.requested_pibd_segments.write();
+		let (req, queued) = requests.iter_mut().find(|(r, queued)| {
+			!*queued
+				&& &r.identifier == id
+				&& r.last_peer == Some(peer_addr)
+				&& r.archive_hash == archive_hash
+		})?;
+		*queued = true;
+		Some(req.clone())
 	}
 
 	/// Remove segments with request timestamps less than cutoff time
@@ -611,8 +718,8 @@ impl SyncState {
 	) -> Vec<(SegmentTypeIdentifier, Option<SocketAddr>)> {
 		let cutoff_time = Utc::now() - Duration::seconds(timeout_seconds);
 		let mut removed_segments = vec![];
-		self.requested_pibd_segments.write().retain(|i| {
-			if i.request_time <= cutoff_time {
+		self.requested_pibd_segments.write().retain(|(i, queued)| {
+			if !queued && i.request_time <= cutoff_time {
 				debug!("Removing + retrying PIBD request after timeout: {:?}", i);
 				removed_segments.push((i.identifier.clone(), i.last_peer));
 				false
@@ -628,7 +735,7 @@ impl SyncState {
 		self.requested_pibd_segments
 			.read()
 			.iter()
-			.any(|i| &i.identifier == id)
+			.any(|(i, _)| &i.identifier == id)
 	}
 
 	/// Mark a requested PIBD segment as rejected for this peer.
@@ -701,61 +808,115 @@ impl SyncState {
 		self.requested_pibd_segments.read().len()
 	}
 
+	/// Count pending PIBD requests for a peer
+	pub fn pending_pibd_segments_from(&self, peer_addr: SocketAddr) -> usize {
+		self.requested_pibd_segments
+			.read()
+			.iter()
+			.filter(|(req, queued)| !queued && req.last_peer == Some(peer_addr))
+			.count()
+	}
+
 	/// Amount of pending PIHD segment requests
 	pub fn pending_pihd_segments_count(&self) -> usize {
 		self.requested_pihd_header_segments.read().len()
 	}
 
-	/// Track a pending PIHD header segment request.
-	pub fn add_pihd_header_segment(
+	/// Register within the current PIHD epoch.
+	pub fn request_pihd_header_segment(
 		&self,
 		id: SegmentIdentifier,
 		peer_addr: SocketAddr,
 		target_height: u64,
-	) {
+	) -> Option<PIHDHeaderSegmentContainer> {
+		let status = self.current.read();
+		if !matches!(
+			*status,
+			SyncStatus::HeaderSync {
+				sync_head,
+				sync_mode: HeaderSyncMode::Pihd,
+				..
+			} if id.idx >= sync_head.height.checked_shr(id.height.into())?
+		) {
+			return None;
+		}
+		let request = PIHDHeaderSegmentContainer::new(id, peer_addr, target_height);
 		let mut requested_segments = self.requested_pihd_header_segments.write();
 		if let Some(existing) = requested_segments
 			.iter_mut()
 			.find(|i| i.identifier == id && i.peer_addr == peer_addr)
 		{
-			existing.request_time = Utc::now();
-			existing.responded = false;
-			existing.target_height = target_height;
+			*existing = request.clone();
 		} else {
-			requested_segments.push(PIHDHeaderSegmentContainer::new(
-				id,
-				peer_addr,
-				target_height,
-			));
+			requested_segments.push(request.clone());
 		}
+		Some(request)
 	}
 
 	/// Mark a pending PIHD header segment request as having received a response.
-	pub fn mark_pihd_header_segment_responded(&self, id: SegmentIdentifier, peer_addr: SocketAddr) {
+	pub fn mark_pihd_header_segment_responded(&self, request: &PIHDHeaderSegmentContainer) -> bool {
 		if let Some(existing) = self
 			.requested_pihd_header_segments
 			.write()
 			.iter_mut()
-			.find(|i| i.identifier == id && i.peer_addr == peer_addr)
+			.find(|i| i.request_id == request.request_id && !i.responded)
 		{
 			existing.responded = true;
+			true
+		} else {
+			false
 		}
 	}
 
 	/// Remove a pending PIHD header segment request.
-	pub fn remove_pihd_header_segment(&self, id: SegmentIdentifier, peer_addr: SocketAddr) {
+	pub fn remove_pihd_header_segment(&self, request: &PIHDHeaderSegmentContainer) {
 		self.requested_pihd_header_segments
 			.write()
-			.retain(|i| i.identifier != id || i.peer_addr != peer_addr);
+			.retain(|i| i.request_id != request.request_id);
 	}
 
-	/// Mark a PIHD header segment request as failed for this peer.
-	pub fn reject_pihd_header_segment_from(&self, id: SegmentIdentifier, peer_addr: SocketAddr) {
-		self.remove_pihd_header_segment(id, peer_addr);
+	/// Reject only if attempt and response state match
+	pub fn reject_pihd_header_segment_from(&self, request: &PIHDHeaderSegmentContainer) -> bool {
+		let mut requested = self.requested_pihd_header_segments.write();
+		let pos = match requested
+			.iter()
+			.position(|r| r.request_id == request.request_id && r.responded == request.responded)
+		{
+			Some(pos) => pos,
+			None => return false,
+		};
+		requested.remove(pos);
 		let mut rejected = self.rejected_pihd_peers.write();
-		rejected.push(peer_addr);
+		rejected.push(request.peer_addr);
 		if rejected.len() > MAX_REJECTED_PIHD_PEERS {
 			rejected.remove(0);
+		}
+		true
+	}
+
+	/// Apply progress only for the current attempt
+	pub fn complete_pihd_header_segment(
+		&self,
+		request: &PIHDHeaderSegmentContainer,
+		new_head: Option<Tip>,
+	) {
+		let mut status = self.current.write();
+		if let SyncStatus::HeaderSync {
+			sync_head,
+			sync_mode: HeaderSyncMode::Pihd,
+			..
+		} = &mut *status
+		{
+			let mut requested = self.requested_pihd_header_segments.write();
+			if let Some(pos) = requested
+				.iter()
+				.position(|r| r.request_id == request.request_id)
+			{
+				requested.remove(pos);
+				if let Some(head) = new_head {
+					*sync_head = head;
+				}
+			}
 		}
 	}
 
@@ -773,26 +934,26 @@ impl SyncState {
 			.any(|i| i.identifier == id)
 	}
 
-	/// Amount of requested PIHD header segments from the given peer.
+	/// Count unanswered PIHD requests for this peer
 	pub fn pending_pihd_segments_count_from(&self, peer_addr: SocketAddr) -> usize {
 		self.requested_pihd_header_segments
 			.read()
 			.iter()
-			.filter(|req| req.peer_addr == peer_addr)
+			.filter(|req| req.peer_addr == peer_addr && !req.responded)
 			.count()
 	}
 
-	/// Highest header height expected for a pending PIHD header segment request.
-	pub fn pihd_header_segment_target_height(
+	/// Snapshot a pending request
+	pub fn pihd_header_segment_request(
 		&self,
 		id: SegmentIdentifier,
 		peer_addr: SocketAddr,
-	) -> Option<u64> {
+	) -> Option<PIHDHeaderSegmentContainer> {
 		self.requested_pihd_header_segments
 			.read()
 			.iter()
 			.find(|i| i.identifier == id && i.peer_addr == peer_addr)
-			.map(|i| i.target_height)
+			.cloned()
 	}
 
 	/// Remove completed or stale PIHD header segment requests.
@@ -807,15 +968,17 @@ impl SyncState {
 
 	/// Clear PIHD header requests and invalidate cached received segments
 	pub fn clear_pihd_header_segments(&self) {
-		self.requested_pihd_header_segments.write().clear();
-		// Relaxed is enough here; this only nudges receive caches to drop stale entries.
+		let mut requested = self.requested_pihd_header_segments.write();
+		requested.clear();
+		self.rejected_pihd_peers.write().clear();
+		// The requests lock orders invalidation with new requests
 		self.pihd_header_cache_generation
-			.fetch_add(1, Ordering::Relaxed);
+			.fetch_add(1, Ordering::Release);
 	}
 
 	/// Current PIHD cache reset generation
 	pub fn pihd_header_cache_generation(&self) -> u64 {
-		self.pihd_header_cache_generation.load(Ordering::Relaxed)
+		self.pihd_header_cache_generation.load(Ordering::Acquire)
 	}
 
 	/// Communicate sync error
@@ -1166,6 +1329,42 @@ mod tests {
 	use crate::core::core::{SegmentIdentifier, SegmentType};
 	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+	fn pihd_status() -> SyncStatus {
+		SyncStatus::HeaderSync {
+			sync_head: Tip::default(),
+			sync_mode: HeaderSyncMode::Pihd,
+			highest_height: 4096,
+			highest_diff: Difficulty::zero(),
+		}
+	}
+
+	#[test]
+	fn pihd_restart() {
+		let state = SyncState::new();
+		let id = SegmentIdentifier { height: 9, idx: 0 };
+		let peer = "127.0.0.1:13414".parse().unwrap();
+		state.update(pihd_status());
+		let head = Tip {
+			height: 512,
+			..Tip::default()
+		};
+		let old = state.request_pihd_header_segment(id, peer, 4096).unwrap();
+		assert!(state.mark_pihd_header_segment_responded(&old));
+		state.update(SyncStatus::NoSync);
+		assert_eq!(state.pending_pihd_segments_count(), 0);
+		state.complete_pihd_header_segment(&old, Some(head));
+		assert_eq!(state.status(), SyncStatus::NoSync);
+		state.update(pihd_status());
+		let fresh = state.request_pihd_header_segment(id, peer, 4096).unwrap();
+		assert!(!state.mark_pihd_header_segment_responded(&old));
+		state.remove_pihd_header_segment(&old);
+		state.complete_pihd_header_segment(&old, Some(head));
+		assert_eq!(state.status(), pihd_status());
+		assert!(state.mark_pihd_header_segment_responded(&fresh));
+		state.complete_pihd_header_segment(&fresh, Some(head));
+		assert!(state.request_pihd_header_segment(id, peer, 4096).is_none());
+	}
+
 	#[test]
 	fn preserve_shutdown() {
 		let sync_state = SyncState::new();
@@ -1220,135 +1419,128 @@ mod tests {
 
 	#[test]
 	fn pihd_header_segment_requests_are_peer_specific() {
-		let sync_state = SyncState::new();
+		let state = SyncState::new();
+		state.update(pihd_status());
 		let id = SegmentIdentifier { height: 9, idx: 1 };
-		let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
+		let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
 		let other_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_001);
 
-		sync_state.add_pihd_header_segment(id, peer_addr, 1_024);
+		state.request_pihd_header_segment(id, peer, 1_024).unwrap();
 
-		assert_eq!(
-			sync_state.pihd_header_segment_target_height(id, peer_addr),
-			Some(1_024)
-		);
-		assert_eq!(
-			sync_state.pihd_header_segment_target_height(id, other_peer),
-			None
-		);
+		let request = state.pihd_header_segment_request(id, peer).unwrap();
+		assert_eq!(request.target_height, 1_024);
+		assert!(state.pihd_header_segment_request(id, other_peer).is_none());
 	}
 
 	#[test]
 	fn pihd_header_segment_request_updates_target_height() {
-		let sync_state = SyncState::new();
+		let state = SyncState::new();
+		state.update(pihd_status());
 		let id = SegmentIdentifier { height: 9, idx: 1 };
-		let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
+		let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
 
-		sync_state.add_pihd_header_segment(id, peer_addr, 1_024);
-		sync_state.add_pihd_header_segment(id, peer_addr, 2_048);
+		state.request_pihd_header_segment(id, peer, 1_024).unwrap();
+		state.request_pihd_header_segment(id, peer, 2_048).unwrap();
 
-		assert_eq!(sync_state.requested_pihd_header_segments.read().len(), 1);
-		assert_eq!(
-			sync_state.pihd_header_segment_target_height(id, peer_addr),
-			Some(2_048)
-		);
+		assert_eq!(state.pending_pihd_segments_count(), 1);
+		let request = state.pihd_header_segment_request(id, peer).unwrap();
+		assert_eq!(request.target_height, 2_048);
 	}
 
 	#[test]
 	fn pihd_header_segment_retry_resets_response() {
-		let sync_state = SyncState::new();
+		let state = SyncState::new();
+		state.update(pihd_status());
 		let id = SegmentIdentifier { height: 9, idx: 1 };
-		let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
+		let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
 
-		sync_state.add_pihd_header_segment(id, peer_addr, 1_024);
-		sync_state.mark_pihd_header_segment_responded(id, peer_addr);
-		assert!(sync_state
-			.requested_pihd_header_segments
-			.read()
-			.iter()
-			.any(|req| req.identifier == id && req.peer_addr == peer_addr && req.responded));
+		let request = state.request_pihd_header_segment(id, peer, 1_024).unwrap();
+		assert!(state.mark_pihd_header_segment_responded(&request));
+		assert_eq!(state.pending_pihd_segments_count_from(peer), 0);
+		assert_eq!(state.pending_pihd_segments_count(), 1);
 
-		sync_state.add_pihd_header_segment(id, peer_addr, 2_048);
-		let requested_segments = sync_state.requested_pihd_header_segments.read();
-		let req = requested_segments
-			.iter()
-			.find(|req| req.identifier == id && req.peer_addr == peer_addr)
-			.unwrap();
-		assert!(!req.responded);
-		assert_eq!(req.target_height, 2_048);
+		state.request_pihd_header_segment(id, peer, 2_048).unwrap();
+		let retry = state.pihd_header_segment_request(id, peer).unwrap();
+		assert_eq!(retry.target_height, 2_048);
+		assert_eq!(state.pending_pihd_segments_count_from(peer), 1);
 	}
 
 	#[test]
 	fn retain_pihd_header_segments_drops_stale_requests() {
-		let sync_state = SyncState::new();
+		let state = SyncState::new();
+		state.update(pihd_status());
 		let first = SegmentIdentifier { height: 9, idx: 1 };
 		let second = SegmentIdentifier { height: 9, idx: 2 };
-		let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
+		let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
 
-		sync_state.add_pihd_header_segment(first, peer_addr, 1_024);
-		sync_state.add_pihd_header_segment(second, peer_addr, 1_536);
-		sync_state.retain_pihd_header_segments(|req| req.identifier.idx >= 2);
+		state
+			.request_pihd_header_segment(first, peer, 1_024)
+			.unwrap();
+		state
+			.request_pihd_header_segment(second, peer, 1_536)
+			.unwrap();
+		state.retain_pihd_header_segments(|req| req.identifier.idx >= 2);
 
-		assert_eq!(
-			sync_state.pihd_header_segment_target_height(first, peer_addr),
-			None
-		);
-		assert_eq!(
-			sync_state.pihd_header_segment_target_height(second, peer_addr),
-			Some(1_536)
-		);
+		assert!(state.pihd_header_segment_request(first, peer).is_none());
+		let request = state.pihd_header_segment_request(second, peer).unwrap();
+		assert_eq!(request.target_height, 1_536);
 	}
 
 	#[test]
 	fn clear_pihd_header_segments() {
-		let sync_state = SyncState::new();
+		let state = SyncState::new();
+		state.update(pihd_status());
 		let id = SegmentIdentifier { height: 9, idx: 1 };
-		let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
-		let generation = sync_state.pihd_header_cache_generation();
+		let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
+		let generation = state.pihd_header_cache_generation();
 
-		sync_state.add_pihd_header_segment(id, peer_addr, 1_024);
-		sync_state.clear_pihd_header_segments();
+		state.request_pihd_header_segment(id, peer, 1_024).unwrap();
+		state.clear_pihd_header_segments();
 
-		assert_eq!(
-			sync_state.pihd_header_segment_target_height(id, peer_addr),
-			None
-		);
-		assert!(sync_state.pihd_header_cache_generation() > generation);
+		assert!(state.pihd_header_segment_request(id, peer).is_none());
+		assert!(state.pihd_header_cache_generation() > generation);
 	}
 
 	#[test]
 	fn rejected_pihd_peers_are_drained() {
-		let sync_state = SyncState::new();
+		let state = SyncState::new();
+		state.update(pihd_status());
 		let id = SegmentIdentifier { height: 9, idx: 1 };
-		let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
+		let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
 
-		sync_state.add_pihd_header_segment(id, peer_addr, 1_024);
-		sync_state.reject_pihd_header_segment_from(id, peer_addr);
+		let request = state.request_pihd_header_segment(id, peer, 1_024).unwrap();
+		state.reject_pihd_header_segment_from(&request);
 
-		assert_eq!(
-			sync_state.pihd_header_segment_target_height(id, peer_addr),
-			None
-		);
-		assert_eq!(sync_state.take_rejected_pihd_peers(), vec![peer_addr]);
-		assert!(sync_state.take_rejected_pihd_peers().is_empty());
+		assert!(state.pihd_header_segment_request(id, peer).is_none());
+		assert_eq!(state.take_rejected_pihd_peers(), vec![peer]);
+		assert!(state.take_rejected_pihd_peers().is_empty());
 	}
 
 	#[test]
-	fn get_pibd_segment_archive_hash() {
-		let sync_state = SyncState::new();
+	fn pibd_segment_request() {
+		let state = SyncState::new();
 		let id = SegmentTypeIdentifier::new(
 			SegmentType::Kernel,
 			SegmentIdentifier { height: 9, idx: 1 },
 		);
-		let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
+		let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
 		let archive_hash = Hash::from_vec(&[1; 32]);
 
-		sync_state.add_pibd_segment(&id, peer_addr, archive_hash);
+		state.add_pibd_segment(&id, peer, archive_hash);
 
-		assert_eq!(
-			sync_state.get_pibd_segment_archive_hash(&id, peer_addr),
-			Some(archive_hash)
-		);
-		assert!(sync_state.contains_pibd_segment(&id));
+		assert!(state
+			.claim_pibd_segment(&id, peer, Hash::default())
+			.is_none());
+		let request = state.claim_pibd_segment(&id, peer, archive_hash).unwrap();
+		assert_eq!(request.archive_hash, archive_hash);
+		assert!(state.contains_pibd_segment(&id));
+		assert!(state.claim_pibd_segment(&id, peer, archive_hash).is_none());
+		assert_eq!(state.pending_pibd_segments_from(peer), 0);
+		assert!(state.remove_stale_pibd_requests(0).is_empty());
+		state.remove_pibd_segment_for_archive(&id, peer, archive_hash);
+		assert!(!state.contains_pibd_segment(&id));
+		state.add_pibd_segment(&id, peer, archive_hash);
+		assert_eq!(state.remove_stale_pibd_requests(0), vec![(id, Some(peer))]);
 	}
 
 	#[test]
