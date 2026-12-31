@@ -39,7 +39,7 @@ impl VersionHandler {
 
 		Ok(Version {
 			node_version: CRATE_VERSION.to_owned(),
-			node_user_agent: user_agent(false),
+			node_user_agent: user_agent(),
 			block_header_version: head.version.into(),
 		})
 	}

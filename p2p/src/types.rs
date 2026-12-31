@@ -608,6 +608,7 @@ pub struct PeerLiveInfo {
 pub struct PeerInfo {
 	pub capabilities: Capabilities,
 	pub user_agent: String,
+	pub rev: Option<String>,
 	pub version: ProtocolVersion,
 	pub addr: PeerAddr,
 	pub direction: Direction,
@@ -668,12 +669,26 @@ impl PeerInfo {
 	}
 }
 
+#[cfg(test)]
+pub(crate) fn test_peer_info(capabilities: Capabilities) -> PeerInfo {
+	PeerInfo {
+		capabilities,
+		user_agent: "test".to_owned(),
+		rev: None,
+		version: ProtocolVersion::local(),
+		addr: PeerAddr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10000)),
+		direction: Direction::Outbound,
+		live_info: Arc::new(RwLock::new(PeerLiveInfo::new(Difficulty::zero()))),
+	}
+}
+
 /// Flatten out a PeerInfo and nested PeerLiveInfo (taking a read lock on it)
 /// so we can serialize/deserialize the data for the API and the TUI.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerInfoDisplay {
 	pub capabilities: Capabilities,
 	pub user_agent: String,
+	pub rev: Option<String>,
 	pub version: ProtocolVersion,
 	pub addr: PeerAddr,
 	pub direction: Direction,
@@ -685,12 +700,13 @@ impl From<PeerInfo> for PeerInfoDisplay {
 	fn from(info: PeerInfo) -> PeerInfoDisplay {
 		PeerInfoDisplay {
 			capabilities: info.capabilities,
-			user_agent: info.user_agent.clone(),
 			version: info.version,
 			addr: info.addr,
 			direction: info.direction,
 			total_difficulty: info.total_difficulty(),
 			height: info.height(),
+			user_agent: info.user_agent,
+			rev: info.rev,
 		}
 	}
 }

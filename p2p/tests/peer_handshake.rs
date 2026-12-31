@@ -21,8 +21,8 @@ use grin_util::StopState;
 use crate::core::core::hash::Hash;
 use crate::core::global;
 use crate::core::pow::Difficulty;
-use crate::p2p::types::PeerAddr;
-use grin_p2p::msg::PeerAddrs;
+use crate::p2p::types::{PeerAddr, PeerInfoDisplay};
+use grin_p2p::msg::{rev, PeerAddrs, USER_AGENT};
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
@@ -103,7 +103,8 @@ fn peer_handshake() {
 
 		let peer = server.connect(PeerAddr(peer_addr)).unwrap();
 
-		assert!(peer.info.user_agent.ends_with(env!("CARGO_PKG_VERSION")));
+		assert_eq!(peer.info.user_agent, USER_AGENT);
+		assert_eq!(peer.info.rev.as_deref(), rev());
 
 		thread::sleep(time::Duration::from_secs(1));
 
@@ -133,6 +134,9 @@ fn peer_handshake() {
 		peer.send_ping(Difficulty::min_dma(), 0).unwrap();
 		thread::sleep(time::Duration::from_secs(1));
 
+		let inbound = server.peers.get_connected_peer(allow_addr).unwrap();
+		let info = PeerInfoDisplay::from(inbound.info.clone());
+		assert_eq!(info.rev.as_deref(), rev());
 		assert!(server2.peers.iter().connected().count() > 0);
 
 		server2
