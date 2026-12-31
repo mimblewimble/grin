@@ -113,24 +113,25 @@ TODO: Provide example
 | Size | Name            | Data Type        | Description/Comments                                                                       |
 |------|-----------------|------------------|--------------------------------------------------------------------------------------------|
 | 4    | Version         | uint32           | Protocol version of the sender.                                                            |
-| 1    | Capabilities    | CapabilitiesMask | Bitmask representing the capabilities of the sender.                                       |
+| 4    | Capabilities    | CapabilitiesMask | Bitmask representing the capabilities of the sender.                                       |
 | 8    | Nonce           | uint64           | Randomly generated for each handshake to help detect connections to yourself.              |
 | 8    | TotalDifficulty | uint64           | Total difficulty accumulated by the sender. Used to check whether sync may be needed.      |
 | 7/19 | SenderAddress   | SocketAddress    | Network address of the sender. 7 bytes for IPv4 or 19 bytes for IPv6.                      |
 | 7/19 | ReceiverAddress | SocketAddress    | Network address of the receiver. 7 bytes for IPv4 or 19 bytes for IPv6.                    |
 | ?    | UserAgent       | VAR_STR          | Name and version of the software. Example: "MW/Grin 0.1.2"                                 |
 | 32   | Hash            | uint8[32]        | Genesis block of the current chain. Testnet1/2/3 and mainnet all have a different genesis. |
+| ?    | Rev             | VAR_STR          | Software revision in ASCII hex (max 255 bytes), empty if unavailable.                      |
 
 ##### Shake
 
 | Size | Name            | Data Type        | Description/Comments                                                                       |
 |------|-----------------|------------------|--------------------------------------------------------------------------------------------|
 | 4    | Version         | uint32           | Protocol version of the sender.                                                            |
-| 1    | Capabilities    | CapabilitiesMask | Bitmask representing the capabilities of the sender.                                       |
-| 8    | Nonce           | uint64           | Randomly generated for each handshake to help detect connections to yourself.              |
+| 4    | Capabilities    | CapabilitiesMask | Bitmask representing the capabilities of the sender.                                       |
 | 8    | TotalDifficulty | uint64           | Total difficulty accumulated by the sender. Used to check whether sync may be needed.      |
 | ?    | UserAgent       | VAR_STR          | Name and version of the software. Example: "MW/Grin 0.1.2"                                 |
 | 32   | Hash            | uint8[32]        | Genesis block of the current chain. Testnet1/2/3 and mainnet all have a different genesis. |
+| ?    | Rev             | VAR_STR          | Software revision in ASCII hex (max 255 bytes), empty if unavailable.                      |
 
 ##### Ping
 
@@ -150,7 +151,7 @@ TODO: Provide example
 
 | Size | Name         | Data Type        | Description/Comments                   |
 |------|--------------|------------------|----------------------------------------|
-| 1    | Capabilities | CapabilitiesMask | The capabilities the peer should have. |
+| 4    | Capabilities | CapabilitiesMask | The capabilities the peer should have. |
 
 ##### PeerAddrs
 
@@ -265,6 +266,8 @@ Any feature that users will have the ability to disable should be implemented as
 ### Protocol Version
 
 Any change to the p2p protocol that is not toggled by the addition of a new capability should result in an increase in protocol version (See Hand & Shake messages above). This includes any addition or removal of a field or entire message, or any backward-incompatible behavior change to an existing field or message. When interacting with peers on an older protocol version, backward compatibility must be maintained, so the newer node should follow the rules of the older protocol version.
+
+`Hand` and `Shake` need no version bump for `Rev`. Older Grin peers ignore it. Newer peers treat a missing `Rev` as empty.
 
 ##### Phasing out old peers
 
