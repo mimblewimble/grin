@@ -1154,6 +1154,7 @@ dependencies = [
  "bytes 0.5.6",
  "chrono",
  "enum_primitive",
+ "git2",
  "grin_chain",
  "grin_core",
  "grin_pool",

@@ -32,3 +32,4 @@ grin_pool = { path = "../pool", version = "5.5.2" }
 
 [build-dependencies]
 built = { version = "0.8.0", features = ["git2"]}
+git2 = { version = "0.21", default-features = false }
