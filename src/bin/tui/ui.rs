@@ -16,11 +16,11 @@
 //! of various subsystems
 
 use super::constants::MAIN_MENU;
-use crate::built_info;
 use crate::servers::Server;
 use crate::tui::constants::{ROOT_STACK, VIEW_BASIC_STATUS, VIEW_MINING, VIEW_PEER_SYNC};
 use crate::tui::types::{TUIStatusListener, UIMessage};
 use crate::tui::{logs, menu, mining, peers, status, version};
+use crate::version_string;
 use chrono::prelude::Utc;
 use cursive::direction::Orientation;
 use cursive::theme::BaseColor::{Black, Blue, Cyan, White};
@@ -102,7 +102,7 @@ impl UI {
 		title_string.append(StyledString::styled(
 			format!(
 				"Grin Version {} [{:?}]",
-				built_info::PKG_VERSION,
+				version_string(),
 				global::get_chain_type()
 			),
 			Dark(BaseColor::Green),

@@ -157,11 +157,15 @@ impl Handshake {
 		}
 
 		debug!(
-			"Connected! Cumulative {} offered from {:?}, {:?}, {:?}, {:?}",
+			"Connected! Cumulative {} offered from {:?}, {:?}, {:?}{}, {:?}",
 			shake.total_difficulty.to_num(),
 			peer_info.addr,
 			peer_info.version,
 			peer_info.user_agent,
+			peer_info
+				.rev
+				.as_ref()
+				.map_or_else(String::new, |rev| format!(", rev {}", rev)),
 			peer_info.capabilities,
 		);
 		// when more than one protocol version is supported, choosing should go here

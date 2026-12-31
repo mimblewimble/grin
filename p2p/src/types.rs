@@ -688,6 +688,7 @@ pub(crate) fn test_peer_info(capabilities: Capabilities) -> PeerInfo {
 pub struct PeerInfoDisplay {
 	pub capabilities: Capabilities,
 	pub user_agent: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub rev: Option<String>,
 	pub version: ProtocolVersion,
 	pub addr: PeerAddr,

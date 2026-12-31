@@ -95,6 +95,9 @@ impl HTTPNodeClient {
 				writeln!(e, "Chain type: {}", status.chain).unwrap();
 				writeln!(e, "Protocol version: {:?}", status.protocol_version).unwrap();
 				writeln!(e, "User agent: {}", status.user_agent).unwrap();
+				if let Some(rev) = status.rev {
+					writeln!(e, "Revision: {}", rev).unwrap();
+				}
 				writeln!(e, "Connections: {}", status.connections).unwrap();
 				writeln!(e, "Chain height: {}", status.tip.height).unwrap();
 				writeln!(e, "Last block hash: {}", status.tip.last_block_pushed).unwrap();
@@ -126,6 +129,9 @@ impl HTTPNodeClient {
 					writeln!(e, "Peer {}:", index).unwrap();
 					writeln!(e, "Capabilities: {:?}", connected_peer.capabilities).unwrap();
 					writeln!(e, "User agent: {}", connected_peer.user_agent).unwrap();
+					if let Some(rev) = connected_peer.rev {
+						writeln!(e, "Revision: {}", rev).unwrap();
+					}
 					writeln!(e, "Version: {:?}", connected_peer.version).unwrap();
 					writeln!(e, "Peer address: {}", connected_peer.addr).unwrap();
 					writeln!(e, "Height: {}", connected_peer.height).unwrap();

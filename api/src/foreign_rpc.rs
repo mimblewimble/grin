@@ -514,6 +514,8 @@ pub trait ForeignRpc: Sync + Send {
 		"result": {
 			"Ok": {
 			"node_version": "2.1.0-beta.2",
+			"node_user_agent": "MW/Grin 2.1.0-beta.2",
+			"node_rev": "abcdef0",
 			"block_header_version": 2
 			}
 		}

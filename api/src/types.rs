@@ -38,7 +38,11 @@ pub struct Version {
 	/// Current node API Version (api crate version)
 	pub node_version: String,
 	/// Node user-agent version
+	#[serde(default)]
 	pub node_user_agent: String,
+	/// Node revision
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub node_rev: Option<String>,
 	/// Block header version
 	pub block_header_version: u16,
 }
@@ -74,8 +78,11 @@ pub struct Status {
 	pub chain: String,
 	// The protocol version
 	pub protocol_version: u32,
-	// The user user agent
+	// The node user agent
 	pub user_agent: String,
+	// The node revision
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub rev: Option<String>,
 	// The current number of connections
 	pub connections: u32,
 	// The state of the current fork Tip
@@ -98,6 +105,7 @@ impl Status {
 			chain: global::get_chain_type().shortname(),
 			protocol_version: ser::ProtocolVersion::local().into(),
 			user_agent: p2p::msg::user_agent(),
+			rev: p2p::msg::rev().map(str::to_owned),
 			connections,
 			tip: Tip::from_tip(current_tip),
 			sync_status,
@@ -799,6 +807,23 @@ pub struct PoolInfo {
 mod test {
 	use super::*;
 	use serde_json;
+
+	#[test]
+	fn version_compatibility() {
+		let old = r#"{"node_version":"5.5.2","block_header_version":5}"#;
+		let version: Version = serde_json::from_str(old).unwrap();
+		assert!(version.node_user_agent.is_empty());
+		assert_eq!(version.node_rev, None);
+	}
+
+	#[test]
+	fn status_revision() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let status = Status::from_tip_and_peers(chain::Tip::default(), 0, "no_sync".into(), None);
+		let json = serde_json::to_value(status).unwrap();
+		assert_eq!(json["user_agent"], p2p::msg::USER_AGENT);
+		assert_eq!(json["rev"].as_str(), p2p::msg::rev());
+	}
 
 	#[test]
 	fn serialize_output_printable() {

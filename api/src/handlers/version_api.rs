@@ -18,7 +18,7 @@ use crate::rest::*;
 use crate::router::{Handler, ResponseFuture};
 use crate::types::Version;
 use crate::web::*;
-use grin_p2p::msg::user_agent;
+use grin_p2p::msg::{rev, user_agent};
 use hyper::body::Incoming;
 use hyper::Request;
 use std::sync::Weak;
@@ -40,6 +40,7 @@ impl VersionHandler {
 		Ok(Version {
 			node_version: CRATE_VERSION.to_owned(),
 			node_user_agent: user_agent(),
+			node_rev: rev().map(str::to_owned),
 			block_header_version: head.version.into(),
 		})
 	}

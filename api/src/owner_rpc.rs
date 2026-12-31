@@ -50,9 +50,10 @@ pub trait OwnerRpc: Sync + Send {
 		"result": {
 			"Ok": {
 			"chain": "main",
-			"protocol_version": "2",
+			"protocol_version": 2,
 			"user_agent": "MW/Grin 2.x.x",
-			"connections": "8",
+			"rev": "abcdef0",
+			"connections": 8,
 			"tip": {
 				"height": 371553,
 				"last_block_pushed": "00001d1623db988d7ed10c5b6319360a52f20c89b4710474145806ba0e8455ec",
@@ -221,8 +222,10 @@ pub trait OwnerRpc: Sync + Send {
 				},
 				"flags": "Defunct",
 				"last_banned": 0,
+				"last_attempt": 1570129317,
 				"last_connected": 1570129317,
-				"user_agent": "MW/Grin 2.0.0"
+				"user_agent": "MW/Grin 2.0.0",
+				"rev": "abcdef0"
 			}
 			]
 		}
@@ -264,6 +267,7 @@ pub trait OwnerRpc: Sync + Send {
 				"height": 374510,
 				"total_difficulty": 1133954621205750,
 				"user_agent": "MW/Grin 2.0.0",
+				"rev": "abcdef0",
 				"version": 1
 			},
 			{
