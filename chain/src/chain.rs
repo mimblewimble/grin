@@ -42,7 +42,7 @@ use grin_store::Error::NotFoundErr;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -158,6 +158,7 @@ pub struct Chain {
 	pow_verifier: fn(&BlockHeader) -> Result<(), pow::Error>,
 	denylist: Arc<RwLock<Vec<Hash>>>,
 	archive_mode: bool,
+	compaction_stopped: AtomicBool,
 	genesis: Block,
 }
 
@@ -208,6 +209,7 @@ impl Chain {
 			pow_verifier,
 			denylist: Arc::new(RwLock::new(vec![])),
 			archive_mode,
+			compaction_stopped: AtomicBool::new(false),
 			genesis,
 		};
 
@@ -1324,6 +1326,12 @@ impl Chain {
 		Ok(())
 	}
 
+	/// Prevent new compactions and wait for the current writer to finish
+	pub fn stop_compaction(&self) {
+		self.compaction_stopped.store(true, Ordering::Relaxed);
+		drop(self.txhashset.read());
+	}
+
 	/// Triggers chain compaction.
 	///
 	/// * compacts the txhashset based on current prune_list
@@ -1354,6 +1362,9 @@ impl Chain {
 		// Take a write lock on the txhashet and start a new writeable db batch.
 		let header_pmmr = self.header_pmmr.read();
 		let mut txhashset = self.txhashset.write();
+		if self.compaction_stopped.load(Ordering::Relaxed) {
+			return Ok(());
+		}
 		let mut batch = self.store.batch()?;
 
 		let head = batch.head()?;

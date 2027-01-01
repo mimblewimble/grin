@@ -105,6 +105,34 @@ fn init_archive_chain(dir: &str) -> Chain {
 }
 
 #[test]
+fn stop_compaction() {
+	use std::sync::mpsc;
+	use std::time::Duration;
+
+	let dir = ".grin.stop_compaction";
+	clean_output_dir(dir);
+	let chain = init_archive_chain(dir);
+	let txhashset = chain.txhashset();
+	let (tx, rx) = mpsc::channel();
+	std::thread::scope(|scope| {
+		let _writer = txhashset.write();
+		scope.spawn(|| {
+			tx.send(()).unwrap();
+			chain.stop_compaction();
+			tx.send(()).unwrap();
+		});
+		rx.recv().unwrap();
+		assert_eq!(
+			rx.recv_timeout(Duration::from_millis(100)),
+			Err(mpsc::RecvTimeoutError::Timeout)
+		);
+	});
+	chain.compact().unwrap();
+	assert_eq!(chain.store().compaction_head().unwrap(), None);
+	clean_output_dir(dir);
+}
+
+#[test]
 fn archive_compaction() {
 	let chain_dir = ".grin.archive_compaction";
 	clean_output_dir(chain_dir);

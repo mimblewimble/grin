@@ -587,6 +587,7 @@ impl Server {
 		{
 			self.sync_state.update(SyncStatus::Shutdown);
 			self.stop_state.stop();
+			self.chain.stop_compaction();
 
 			if let Some(connect_thread) = self.connect_thread {
 				match connect_thread.join() {
