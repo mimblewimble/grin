@@ -183,7 +183,7 @@ impl SyncRunner {
 					unwrap_or_restart_loop!(complete_sync(
 						&self.sync_state,
 						&self.stop_state,
-						|| self.chain.compact()
+						|| self.chain.compact_if_needed()
 					));
 				}
 

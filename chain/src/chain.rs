@@ -1338,20 +1338,25 @@ impl Chain {
 	/// * removes historical blocks and associated data from the db (unless archive mode)
 	///
 	pub fn compact(&self) -> Result<(), Error> {
-		// Avoid repeated compaction across frequent restarts
-		// Wait until head reaches tail + cut-through horizon + COMPACTION_INTERVAL_BLOCKS
-		if !self.archive_mode() {
-			if let (Ok(tail), Ok(head)) = (self.tail(), self.head()) {
-				let horizon = global::cut_through_horizon() as u64;
-				let threshold = horizon.saturating_add(COMPACTION_INTERVAL_BLOCKS);
-				let next_compact = tail.height.saturating_add(threshold);
-				if next_compact > head.height {
-					debug!(
-						"compact: skipping startup compaction (next at {})",
-						next_compact
-					);
-					return Ok(());
-				}
+		self.compact_inner(false)
+	}
+
+	/// Respect the archive interval for automatic compaction
+	pub fn compact_if_needed(&self) -> Result<(), Error> {
+		self.compact_inner(true)
+	}
+
+	fn compact_inner(&self, automatic: bool) -> Result<(), Error> {
+		if let (Ok(tail), Ok(head)) = (self.tail(), self.head()) {
+			let horizon = global::cut_through_horizon() as u64;
+			let threshold = horizon.saturating_add(COMPACTION_INTERVAL_BLOCKS);
+			let next_compact = tail.height.saturating_add(threshold);
+			if next_compact > head.height {
+				debug!(
+					"compact: skipping startup compaction (next at {})",
+					next_compact
+				);
+				return Ok(());
 			}
 		}
 
@@ -1370,7 +1375,7 @@ impl Chain {
 		let head = batch.head()?;
 		// Archive compaction does not advance the body tail
 		// Check the marker under the write lock to serialize compaction attempts
-		if self.archive_mode() {
+		if automatic && self.archive_mode() {
 			if let Some(last_compact) = batch.compaction_head()?.map(|x| x.height) {
 				let next_compact = last_compact.saturating_add(COMPACTION_INTERVAL_BLOCKS);
 				if last_compact <= head.height && next_compact > head.height {

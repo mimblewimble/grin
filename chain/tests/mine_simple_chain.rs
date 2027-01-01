@@ -136,31 +136,35 @@ fn stop_compaction() {
 fn archive_compaction() {
 	let chain_dir = ".grin.archive_compaction";
 	clean_output_dir(chain_dir);
-	let chain = init_archive_chain(chain_dir);
+	let mut chain = init_archive_chain(chain_dir);
 	let keychain = ExtKeychain::from_random_seed(false).unwrap();
-	let block = prepare_block(&keychain, &chain.head_header().unwrap(), &chain, 1);
-	process_block(&chain, &block);
-	chain.compact().unwrap();
-	let compacted = chain.store().compaction_head().unwrap().unwrap();
-	drop(chain);
-
-	let chain = init_archive_chain(chain_dir);
-	let block = prepare_block(&keychain, &chain.head_header().unwrap(), &chain, 2);
-	process_block(&chain, &block);
-	chain.compact().unwrap();
-	assert_eq!(chain.store().compaction_head().unwrap(), Some(compacted));
-
+	// Tail starts at 1, plus the cut-through horizon and 60 blocks
+	let first = 1 + u64::from(global::cut_through_horizon()) + 60;
 	let mut outputs = vec![];
-	for height in 3..=61 {
+	for height in 1..=first + 60 {
 		let block = prepare_block(&keychain, &chain.head_header().unwrap(), &chain, height);
 		outputs.push((block.outputs()[0].commitment(), height));
 		process_block(&chain, &block);
-		if height == 60 {
+		if height == first - 1 {
 			chain.compact().unwrap();
-			assert_eq!(chain.store().compaction_head().unwrap(), Some(compacted));
+			assert_eq!(chain.store().compaction_head().unwrap(), None);
+		} else if height == first {
+			chain.compact_if_needed().unwrap();
+			drop(chain);
+			chain = init_archive_chain(chain_dir);
+			assert_eq!(
+				chain.store().compaction_head().unwrap(),
+				Some(chain.head().unwrap())
+			);
+		} else if height == first + 59 {
+			chain.compact_if_needed().unwrap();
+			assert_eq!(
+				chain.store().compaction_head().unwrap().unwrap().height,
+				first
+			);
 		}
 	}
-	chain.compact().unwrap();
+	chain.compact_if_needed().unwrap();
 	assert_eq!(
 		chain.store().compaction_head().unwrap(),
 		Some(chain.head().unwrap())
@@ -173,10 +177,6 @@ fn archive_compaction() {
 		for (commit, _) in outputs.iter().take(count) {
 			batch.delete_output_pos_height(commit).unwrap();
 		}
-		// A marker ahead of the head must not suppress compaction
-		let mut marker = chain.head().unwrap();
-		marker.height += 1;
-		batch.save_compaction_head(&marker).unwrap();
 		batch.commit().unwrap();
 		chain.compact().unwrap();
 		assert_eq!(
@@ -217,11 +217,12 @@ fn archive_compaction() {
 			&[0],
 		)
 		.unwrap();
+	// A marker ahead of the head must not suppress compaction
 	let mut marker = chain.head().unwrap();
 	marker.height += 1;
 	batch.save_compaction_head(&marker).unwrap();
 	batch.commit().unwrap();
-	chain.compact().unwrap();
+	chain.compact_if_needed().unwrap();
 	for ((commit, _), expected) in outputs.iter().zip(expected) {
 		let actual = store.get_output_pos_height(commit).unwrap().unwrap();
 		assert_eq!((actual.pos, actual.height), (expected.pos, expected.height));
