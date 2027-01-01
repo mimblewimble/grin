@@ -85,6 +85,7 @@ impl Peers {
 			addr: peer_info.addr,
 			capabilities: peer_info.capabilities,
 			user_agent: peer_info.user_agent.clone(),
+			rev: peer_info.rev.clone(),
 			flags: State::Healthy,
 			last_banned: 0,
 			ban_reason: ReasonForBan::None,
@@ -120,6 +121,7 @@ impl Peers {
 			addr,
 			capabilities: Capabilities::UNKNOWN,
 			user_agent: "".to_string(),
+			rev: None,
 			flags: State::Banned,
 			last_banned: Utc::now().timestamp(),
 			ban_reason,
@@ -180,6 +182,7 @@ impl Peers {
 				addr: peer_addr,
 				capabilities: Capabilities::UNKNOWN,
 				user_agent: "".to_string(),
+				rev: None,
 				flags: State::Banned,
 				last_banned: Utc::now().timestamp(),
 				ban_reason,
@@ -911,6 +914,7 @@ impl NetAdapter for Peers {
 					addr: pa,
 					capabilities: Capabilities::UNKNOWN,
 					user_agent: "".to_string(),
+					rev: None,
 					flags: State::Unknown,
 					last_banned: 0,
 					ban_reason: ReasonForBan::None,
@@ -1033,5 +1037,37 @@ impl<I: Iterator<Item = Arc<Peer>>> PeersIter<I> {
 	/// Count the current (filtered) peers.
 	pub fn count(self) -> usize {
 		self.iter.count()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::core::ser::{self, ProtocolVersion};
+	use crate::types::test_peer_info;
+
+	#[test]
+	fn peer_revision_on_reconnect() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let dir = tempfile::tempdir().unwrap();
+		let store = PeerStore::new(dir.path().to_str().unwrap()).unwrap();
+		let adapter = Arc::new(crate::DummyAdapter {});
+		let peers = Peers::new(store, adapter, P2PConfig::default());
+		let mut info = test_peer_info(Capabilities::UNKNOWN);
+		info.addr = PeerAddr("185.168.1.5:3414".parse().unwrap());
+
+		for rev in [Some("abc"), Some("def"), None] {
+			info.rev = rev.map(str::to_owned);
+			peers.record_connected(&info);
+			assert_eq!(peers.get_peer(info.addr).unwrap().rev, info.rev);
+		}
+
+		// Older peer records end at last_attempt
+		let peer = peers.get_peer(info.addr).unwrap();
+		let mut bytes = ser::ser_vec(&peer, ProtocolVersion::local()).unwrap();
+		bytes.truncate(bytes.len() - 8);
+		let old: PeerData = ser::deserialize_default(&mut bytes.as_slice()).unwrap();
+		assert_eq!(old.last_attempt, peer.last_attempt);
+		assert_eq!(old.rev, None);
 	}
 }

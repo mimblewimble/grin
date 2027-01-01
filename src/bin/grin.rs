@@ -49,12 +49,17 @@ pub mod built_info {
 	include!(concat!(env!("OUT_DIR"), "/built.rs"));
 }
 
+fn version_string() -> String {
+	match p2p::msg::rev() {
+		Some(rev) => format!("{} {}", built_info::PKG_VERSION, rev),
+		None => built_info::PKG_VERSION.to_owned(),
+	}
+}
+
 pub fn info_strings() -> (String, String) {
 	(
 		format!(
-			"This is Grin version {}{}, built for {} by {}.",
-			built_info::PKG_VERSION,
-			built_info::GIT_COMMIT_HASH.map_or_else(|| "".to_owned(), |v| format!(" (git {})", v)),
+			"Built for {} by {}.",
 			built_info::TARGET,
 			built_info::RUSTC_VERSION,
 		),
@@ -68,7 +73,7 @@ pub fn info_strings() -> (String, String) {
 
 fn log_build_info() {
 	let (basic_info, detailed_info) = info_strings();
-	info!("{}", basic_info);
+	info!("This is Grin version {}. {}", version_string(), basic_info);
 	debug!("{}", detailed_info);
 }
 
@@ -83,9 +88,8 @@ fn main() {
 
 fn real_main() -> i32 {
 	let yml = load_yaml!("grin.yml");
-	let args = App::from_yaml(yml)
-		.version(built_info::PKG_VERSION)
-		.get_matches();
+	let version = version_string();
+	let args = App::from_yaml(yml).version(version.as_str()).get_matches();
 	let mut node_config;
 
 	let explicit_chain_type = if args.is_present("testnet") {

@@ -470,28 +470,12 @@ mod tests {
 	use crate::conn::Tracker;
 	use crate::core::core::SegmentIdentifier;
 	use crate::core::global;
-	use crate::core::pow::Difficulty;
 	use crate::core::ser::ProtocolVersion;
 	use crate::msg::{read_message, write_message};
 	use crate::serv::DummyAdapter;
-	use crate::types::{
-		Capabilities, Direction, PeerAddr, PeerLiveInfo, PIHD_HEADER_SEGMENT_HEIGHT,
-	};
-	use crate::util::RwLock;
+	use crate::types::{test_peer_info, Capabilities, PIHD_HEADER_SEGMENT_HEIGHT};
 	use std::io::Cursor;
-	use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 	use std::sync::atomic::AtomicBool;
-
-	fn test_peer_info(capabilities: Capabilities) -> PeerInfo {
-		PeerInfo {
-			capabilities,
-			user_agent: "test".to_owned(),
-			version: ProtocolVersion::local(),
-			addr: PeerAddr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10000)),
-			direction: Direction::Outbound,
-			live_info: Arc::new(RwLock::new(PeerLiveInfo::new(Difficulty::zero()))),
-		}
-	}
 
 	#[test]
 	fn get_header_segment_returns_header_segment_response() {

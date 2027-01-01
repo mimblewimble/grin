@@ -35,43 +35,28 @@ use cursive_table_view::{TableView, TableViewItem};
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub enum PeerColumn {
 	Address,
-	State,
 	UsedBandwidth,
 	TotalDifficulty,
 	Direction,
 	Version,
 	UserAgent,
+	Rev,
 	Capabilities,
-}
-
-impl PeerColumn {
-	fn _as_str(&self) -> &str {
-		match *self {
-			PeerColumn::Address => "Address",
-			PeerColumn::State => "State",
-			PeerColumn::UsedBandwidth => "Used bandwidth",
-			PeerColumn::Version => "Version",
-			PeerColumn::TotalDifficulty => "Total Difficulty",
-			PeerColumn::Direction => "Direction",
-			PeerColumn::UserAgent => "User Agent",
-			PeerColumn::Capabilities => "Capabilities",
-		}
-	}
 }
 
 impl TableViewItem<PeerColumn> for PeerStats {
 	fn to_column(&self, column: PeerColumn) -> String {
 		// Converts optional size to human readable size
 		fn size_to_string(size: u64) -> String {
-			size.file_size(CONVENTIONAL)
-				.unwrap_or_else(|_| "-".to_string())
+			let mut opts = CONVENTIONAL;
+			opts.space = false;
+			size.file_size(opts).unwrap_or_else(|_| "-".to_string())
 		}
 
 		match column {
 			PeerColumn::Address => self.addr.clone(),
-			PeerColumn::State => self.state.clone(),
 			PeerColumn::UsedBandwidth => format!(
-				"↑: {}, ↓: {}",
+				"↑{} ↓{}",
 				size_to_string(self.sent_bytes_per_sec),
 				size_to_string(self.received_bytes_per_sec),
 			),
@@ -84,6 +69,7 @@ impl TableViewItem<PeerColumn> for PeerStats {
 			PeerColumn::Direction => self.direction.clone(),
 			PeerColumn::Version => format!("{}", self.version),
 			PeerColumn::UserAgent => self.user_agent.clone(),
+			PeerColumn::Rev => self.rev.clone().unwrap_or_default(),
 			PeerColumn::Capabilities => format!("{}", self.capabilities.bits()),
 		}
 	}
@@ -109,7 +95,6 @@ impl TableViewItem<PeerColumn> for PeerStats {
 
 		match column {
 			PeerColumn::Address => sort_by_addr(),
-			PeerColumn::State => self.state.cmp(&other.state).then(sort_by_addr()),
 			PeerColumn::UsedBandwidth => cmp_used_bandwidth(self, other).then(sort_by_addr()),
 			PeerColumn::TotalDifficulty => self
 				.total_difficulty
@@ -118,6 +103,7 @@ impl TableViewItem<PeerColumn> for PeerStats {
 			PeerColumn::Direction => self.direction.cmp(&other.direction).then(sort_by_addr()),
 			PeerColumn::Version => self.version.cmp(&other.version).then(sort_by_addr()),
 			PeerColumn::UserAgent => self.user_agent.cmp(&other.user_agent).then(sort_by_addr()),
+			PeerColumn::Rev => self.rev.cmp(&other.rev).then(sort_by_addr()),
 			PeerColumn::Capabilities => self
 				.capabilities
 				.cmp(&other.capabilities)
@@ -131,18 +117,16 @@ pub struct TUIPeerView;
 impl TUIPeerView {
 	pub fn create() -> impl View {
 		let table_view = TableView::<PeerStats, PeerColumn>::new()
-			.column(PeerColumn::Address, "Address", |c| c.width_percent(16))
-			.column(PeerColumn::State, "State", |c| c.width_percent(8))
-			.column(PeerColumn::UsedBandwidth, "Used bandwidth", |c| {
-				c.width_percent(16)
+			.column(PeerColumn::Address, "Address", |c| c.width_percent(18))
+			.column(PeerColumn::UsedBandwidth, "Bandwidth", |c| {
+				c.width_percent(9)
 			})
-			.column(PeerColumn::Direction, "Direction", |c| c.width_percent(8))
-			.column(PeerColumn::TotalDifficulty, "Total Difficulty", |c| {
-				c.width_percent(24)
-			})
-			.column(PeerColumn::Version, "Proto", |c| c.width_percent(4))
-			.column(PeerColumn::Capabilities, "Capab", |c| c.width_percent(4))
-			.column(PeerColumn::UserAgent, "User Agent", |c| c.width_percent(18));
+			.column(PeerColumn::Direction, "Direction", |c| c.width_percent(7))
+			.column(PeerColumn::TotalDifficulty, "Total Difficulty", |c| c)
+			.column(PeerColumn::Version, "Proto", |c| c.width_percent(3))
+			.column(PeerColumn::Capabilities, "Capab", |c| c.width_percent(3))
+			.column(PeerColumn::UserAgent, "User Agent", |c| c.width_percent(16))
+			.column(PeerColumn::Rev, "Rev", |c| c.width(8));
 		let peer_status_view = ResizedView::with_full_screen(
 			LinearLayout::new(Orientation::Vertical)
 				.child(

@@ -19,6 +19,7 @@ use num::FromPrimitive;
 use rand::prelude::*;
 
 use crate::core::ser::{self, DeserializationMode, Readable, Reader, Writeable, Writer};
+use crate::msg::{read_rev, write_rev};
 use crate::types::{is_private_ip, Capabilities, PeerAddr, ReasonForBan};
 use grin_store::{self, option_to_not_found, Error};
 
@@ -48,6 +49,9 @@ pub struct PeerData {
 	pub capabilities: Capabilities,
 	/// The peer user agent.
 	pub user_agent: String,
+	/// Revision from the last handshake
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub rev: Option<String>,
 	/// State the peer has been detected with.
 	pub flags: State,
 	/// The time the peer was last banned
@@ -73,7 +77,7 @@ impl Writeable for PeerData {
 			[write_i64, self.last_connected],
 			[write_i64, self.last_attempt]
 		);
-		Ok(())
+		write_rev(writer, self.rev.as_deref())
 	}
 }
 
@@ -104,6 +108,7 @@ impl Readable for PeerData {
 				ban_reason,
 				last_connected,
 				last_attempt,
+				rev: read_rev(reader)?,
 			}),
 			None => Err(ser::Error::CorruptedData),
 		}

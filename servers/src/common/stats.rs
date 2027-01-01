@@ -195,6 +195,8 @@ pub struct PeerStats {
 	pub version: ProtocolVersion,
 	/// Peer user agent string.
 	pub user_agent: String,
+	/// Peer revision
+	pub rev: Option<String>,
 	/// difficulty reported by peer
 	pub total_difficulty: u64,
 	/// height reported by peer on ping
@@ -250,6 +252,7 @@ impl PeerStats {
 			addr,
 			version: peer.info.version,
 			user_agent: peer.info.user_agent.clone(),
+			rev: peer.info.rev.clone(),
 			total_difficulty: peer.info.total_difficulty().to_num(),
 			height: peer.info.height(),
 			direction: direction.to_string(),

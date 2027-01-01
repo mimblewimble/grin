@@ -16,7 +16,7 @@ use crate::conn::Tracker;
 use crate::core::core::hash::Hash;
 use crate::core::pow::Difficulty;
 use crate::core::ser::ProtocolVersion;
-use crate::msg::{read_message, user_agent, write_message, Hand, Msg, Shake, Type};
+use crate::msg::{read_message, rev, user_agent, write_message, Hand, Msg, Shake, Type};
 use crate::peer::Peer;
 use crate::types::{
 	Capabilities, Direction, Error, NetAdapter, P2PConfig, PeerAddr, PeerInfo, PeerLiveInfo,
@@ -122,7 +122,8 @@ impl Handshake {
 			total_difficulty,
 			sender_addr: self_addr,
 			receiver_addr: peer_addr,
-			user_agent: user_agent().to_string(),
+			user_agent: user_agent(),
+			rev: rev().map(str::to_owned),
 		};
 
 		// write and read the handshake response
@@ -142,6 +143,7 @@ impl Handshake {
 		let peer_info = PeerInfo {
 			capabilities: shake.capabilities,
 			user_agent: shake.user_agent,
+			rev: shake.rev,
 			addr: peer_addr,
 			version: negotiated_version,
 			live_info: Arc::new(RwLock::new(PeerLiveInfo::new(shake.total_difficulty))),
@@ -155,11 +157,15 @@ impl Handshake {
 		}
 
 		debug!(
-			"Connected! Cumulative {} offered from {:?}, {:?}, {:?}, {:?}",
+			"Connected! Cumulative {} offered from {:?}, {:?}, {:?}{}, {:?}",
 			shake.total_difficulty.to_num(),
 			peer_info.addr,
 			peer_info.version,
 			peer_info.user_agent,
+			peer_info
+				.rev
+				.as_ref()
+				.map_or_else(String::new, |rev| format!(", rev {}", rev)),
 			peer_info.capabilities,
 		);
 		// when more than one protocol version is supported, choosing should go here
@@ -208,6 +214,7 @@ impl Handshake {
 		let peer_info = PeerInfo {
 			capabilities: hand.capabilities,
 			user_agent: hand.user_agent,
+			rev: hand.rev,
 			addr: resolve_peer_addr(hand.sender_addr, conn),
 			version: negotiated_version,
 			live_info: Arc::new(RwLock::new(PeerLiveInfo::new(hand.total_difficulty))),
@@ -233,7 +240,8 @@ impl Handshake {
 			capabilities: capab,
 			genesis: self.genesis,
 			total_difficulty,
-			user_agent: user_agent().to_string(),
+			user_agent: user_agent(),
+			rev: rev().map(str::to_owned),
 		};
 
 		let msg = Msg::new(Type::Shake, shake, negotiated_version)?;

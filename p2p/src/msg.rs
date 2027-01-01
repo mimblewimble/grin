@@ -46,12 +46,18 @@ pub mod built_info {
 }
 
 /// Grin's user agent with current version
+pub const USER_AGENT: &str = concat!("MW/Grin ", env!("CARGO_PKG_VERSION"));
+
 pub fn user_agent() -> String {
-	format!(
-		"MW/Grin {}{}",
-		env!("CARGO_PKG_VERSION"),
-		built_info::GIT_COMMIT_HASH_SHORT.map_or_else(|| "".to_owned(), |v| ".".to_owned() + v)
-	)
+	USER_AGENT.to_owned()
+}
+
+pub fn rev() -> Option<&'static str> {
+	built_info::GIT_COMMIT_HASH_SHORT.filter(|rev| valid_rev(rev))
+}
+
+fn valid_rev(rev: &str) -> bool {
+	!rev.is_empty() && rev.len() <= u8::MAX as usize && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Magic numbers expected in the header of every message
@@ -392,6 +398,31 @@ impl Readable for MsgHeaderWrapper {
 	}
 }
 
+pub(crate) fn write_rev<W: Writer>(writer: &mut W, rev: Option<&str>) -> Result<(), ser::Error> {
+	if rev.is_some_and(|rev| !valid_rev(rev)) {
+		return Err(ser::Error::CorruptedData);
+	}
+	writer.write_bytes(rev.unwrap_or_default())
+}
+
+pub(crate) fn read_rev<R: Reader>(reader: &mut R) -> Result<Option<String>, ser::Error> {
+	// Older messages and peer records have no revision
+	match reader.read_empty_bytes(1) {
+		Err(ser::Error::IOErr(_, std::io::ErrorKind::UnexpectedEof)) => return Ok(None),
+		result => result?,
+	}
+	// The big-endian length must fit in one byte
+	reader.read_empty_bytes(6)?;
+	let len = reader.read_u8()?;
+	if len == 0 {
+		return Ok(None);
+	}
+	match String::from_utf8(reader.read_fixed_bytes(len.into())?) {
+		Ok(rev) if valid_rev(&rev) => Ok(Some(rev)),
+		_ => Err(ser::Error::CorruptedData),
+	}
+}
+
 /// First part of a handshake, sender advertises its version and
 /// characteristics.
 pub struct Hand {
@@ -412,6 +443,8 @@ pub struct Hand {
 	pub receiver_addr: PeerAddr,
 	/// name of version of the software
 	pub user_agent: String,
+	/// sender revision
+	pub rev: Option<String>,
 }
 
 impl Writeable for Hand {
@@ -427,7 +460,7 @@ impl Writeable for Hand {
 		self.receiver_addr.write(writer)?;
 		writer.write_bytes(&self.user_agent)?;
 		self.genesis.write(writer)?;
-		Ok(())
+		write_rev(writer, self.rev.as_deref())
 	}
 }
 
@@ -451,6 +484,7 @@ impl Readable for Hand {
 			sender_addr,
 			receiver_addr,
 			user_agent,
+			rev: read_rev(reader)?,
 		})
 	}
 }
@@ -469,6 +503,8 @@ pub struct Shake {
 	pub total_difficulty: Difficulty,
 	/// name of version of the software
 	pub user_agent: String,
+	/// sender revision
+	pub rev: Option<String>,
 }
 
 impl Writeable for Shake {
@@ -478,7 +514,7 @@ impl Writeable for Shake {
 		self.total_difficulty.write(writer)?;
 		writer.write_bytes(&self.user_agent)?;
 		self.genesis.write(writer)?;
-		Ok(())
+		write_rev(writer, self.rev.as_deref())
 	}
 }
 
@@ -497,6 +533,7 @@ impl Readable for Shake {
 			genesis,
 			total_difficulty,
 			user_agent,
+			rev: read_rev(reader)?,
 		})
 	}
 }
@@ -1045,6 +1082,59 @@ impl fmt::Debug for Consumed {
 
 #[cfg(test)]
 mod tests {
+	use super::*;
+
+	#[test]
+	fn handshake_compatibility() -> Result<(), ser::Error> {
+		let version = ProtocolVersion::local();
+		let header = (version, Capabilities::UNKNOWN.bits());
+		let difficulty = Difficulty::min_dma();
+		let addr = PeerAddr("127.0.0.1:3414".parse().unwrap());
+
+		let mut hand = ser::ser_vec(&(header, 1u64, difficulty, (addr, addr)), version)?;
+		let mut shake = ser::ser_vec(&(header, difficulty), version)?;
+		for body in [&mut hand, &mut shake] {
+			let mut writer = ser::BinWriter::new(body, version);
+			writer.write_bytes(USER_AGENT)?;
+			Hash::from_vec(&[42; 32]).write(&mut writer)?;
+		}
+
+		let revision = [7u64.to_be_bytes().as_slice(), b"abcdef0"].concat();
+		for (suffix, rev) in [
+			(b"".as_slice(), None),
+			(&[0; 8], None),
+			(&revision, Some("abcdef0")),
+		] {
+			let hand = [hand.as_slice(), suffix].concat();
+			let shake = [shake.as_slice(), suffix].concat();
+			let request: Hand = ser::deserialize_default(&mut hand.as_slice())?;
+			let reply: Shake = ser::deserialize_default(&mut shake.as_slice())?;
+			assert_eq!(request.rev.as_deref(), rev);
+			assert_eq!(reply.rev.as_deref(), rev);
+			if !suffix.is_empty() {
+				assert_eq!(ser::ser_vec(&request, version)?, hand);
+				assert_eq!(ser::ser_vec(&reply, version)?, shake);
+			}
+		}
+
+		let invalid = [7u64.to_be_bytes().as_slice(), b"abcdefg"].concat();
+		for suffix in [invalid.as_slice(), &256u64.to_be_bytes()] {
+			let hand = [hand.as_slice(), suffix].concat();
+			assert!(matches!(
+				ser::deserialize_default::<Hand, _>(&mut hand.as_slice()),
+				Err(ser::Error::CorruptedData)
+			));
+		}
+		for suffix in [&revision[..1], &revision[..revision.len() - 1]] {
+			let shake = [shake.as_slice(), suffix].concat();
+			assert!(matches!(
+				ser::deserialize_default::<Shake, _>(&mut shake.as_slice()),
+				Err(ser::Error::IOErr(_, std::io::ErrorKind::UnexpectedEof))
+			));
+		}
+		Ok(())
+	}
+
 	#[test]
 	fn test_max_header_size_limit() {
 		assert_eq!(super::max_header_size(), 578);

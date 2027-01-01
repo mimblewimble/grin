@@ -111,6 +111,7 @@ fn store_banned_peer(addr: PeerAddr) -> PeerStore {
 		addr,
 		capabilities: p2p::Capabilities::UNKNOWN,
 		user_agent: "".to_string(),
+		rev: None,
 		flags: p2p::State::Banned,
 		last_banned: Utc::now().timestamp(),
 		ban_reason: p2p::ReasonForBan::ManualBan,

@@ -76,11 +76,13 @@ impl Default for SeedCheckResult {
 	}
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct SeedCheckConnectAttempt {
 	pub ip_addr: String,
 	pub handshake_success: bool,
 	pub user_agent: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub rev: Option<String>,
 	pub capabilities: Option<String>,
 	pub error: Option<String>,
 }
@@ -136,11 +138,14 @@ pub fn check_seeds(is_testnet: bool, seed: Option<&str>) -> Vec<SeedCheckResult>
 		for r in resolved_dns_entries.iter().rev() {
 			let res = check_seed_health(*r, is_testnet, &peers);
 			if let Ok(p) = res {
-				let user_agent = p.info.user_agent.clone();
 				let capabilities = format!("{:?}", p.info.capabilities);
+				let rev = match &p.info.rev {
+					Some(rev) => format!(" {}", rev),
+					None => String::new(),
+				};
 				info!(
-					"SUCCESS - Performed Handshake with seed for {} at {}. {} - {:?}",
-					s, r, user_agent, p.info.capabilities
+					"SUCCESS - Performed Handshake with seed for {} at {}. {}{} - {}",
+					s, r, p.info.user_agent, rev, capabilities
 				);
 				p.stop("resolved seed");
 				p.wait();
@@ -150,7 +155,8 @@ pub fn check_seeds(is_testnet: bool, seed: Option<&str>) -> Vec<SeedCheckResult>
 					.push(SeedCheckConnectAttempt {
 						ip_addr: r.to_string(),
 						handshake_success: true,
-						user_agent: Some(user_agent),
+						user_agent: Some(p.info.user_agent),
+						rev: p.info.rev,
 						capabilities: Some(capabilities),
 						error: None,
 					});
@@ -159,10 +165,8 @@ pub fn check_seeds(is_testnet: bool, seed: Option<&str>) -> Vec<SeedCheckResult>
 					.unsuccessful_attempts
 					.push(SeedCheckConnectAttempt {
 						ip_addr: r.to_string(),
-						handshake_success: false,
-						user_agent: None,
-						capabilities: None,
 						error: Some(e.to_string()),
+						..SeedCheckConnectAttempt::default()
 					});
 			}
 		}

@@ -14,15 +14,38 @@
 
 //! Build hooks to spit out version info
 
-use std::env;
 use std::path::Path;
 
+fn watch_revision() -> Result<(), git2::Error> {
+	let repo = git2::Repository::discover(".")?;
+	let watch = |path: &Path| println!("cargo:rerun-if-changed={}", path.display());
+
+	// Worktrees have their own HEAD
+	let git = Path::new("../.git");
+	if git.is_file() {
+		watch(git);
+	}
+	let dir = if git.is_dir() { git } else { repo.path() };
+	watch(&dir.join("HEAD"));
+
+	if let Some(name) = repo.find_reference("HEAD")?.symbolic_target()? {
+		let common = repo.commondir();
+		let branch = common.join(name);
+		if branch.is_file() {
+			watch(&branch);
+		} else {
+			// A commit on a packed branch creates a loose ref
+			watch(&common.join("packed-refs"));
+			watch(&common.join("refs/heads"));
+		}
+	}
+	Ok(())
+}
+
 fn main() {
+	// Release archives may not contain Git metadata
+	let _ = watch_revision();
+
 	// build and versioning information
-	let out_dir_path = format!("{}{}", env::var("OUT_DIR").unwrap(), "/built.rs");
-	// don't fail the build if something's missing, may just be cargo release
-	let _ = built::write_built_file_with_opts(
-		Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
-		Path::new(&out_dir_path),
-	);
+	let _ = built::write_built_file();
 }
