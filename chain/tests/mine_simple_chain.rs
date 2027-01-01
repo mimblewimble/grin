@@ -91,6 +91,54 @@ fn mine_short_chain() {
 	clean_output_dir(chain_dir);
 }
 
+fn init_archive_chain(dir: &str) -> Chain {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	Chain::init(
+		dir.to_string(),
+		Arc::new(NoopAdapter {}),
+		global::get_genesis_block(),
+		pow::verify_size,
+		true,
+		None,
+	)
+	.unwrap()
+}
+
+#[test]
+fn archive_compaction() {
+	let chain_dir = ".grin.archive_compaction";
+	clean_output_dir(chain_dir);
+	let chain = init_archive_chain(chain_dir);
+	let keychain = ExtKeychain::from_random_seed(false).unwrap();
+	let block = prepare_block(&keychain, &chain.head_header().unwrap(), &chain, 1);
+	process_block(&chain, &block);
+	chain.compact().unwrap();
+	let compacted = chain.store().compaction_head().unwrap().unwrap();
+	drop(chain);
+
+	let chain = init_archive_chain(chain_dir);
+	let block = prepare_block(&keychain, &chain.head_header().unwrap(), &chain, 2);
+	process_block(&chain, &block);
+	chain.compact().unwrap();
+	assert_eq!(chain.store().compaction_head().unwrap(), Some(compacted));
+
+	for height in 3..=61 {
+		let block = prepare_block(&keychain, &chain.head_header().unwrap(), &chain, height);
+		process_block(&chain, &block);
+		if height == 60 {
+			chain.compact().unwrap();
+			assert_eq!(chain.store().compaction_head().unwrap(), Some(compacted));
+		}
+	}
+	chain.compact().unwrap();
+	assert_eq!(
+		chain.store().compaction_head().unwrap(),
+		Some(chain.head().unwrap())
+	);
+
+	clean_output_dir(chain_dir);
+}
+
 // Convenience wrapper for processing a full block on the test chain.
 fn process_header(chain: &Chain, header: &BlockHeader) {
 	chain
@@ -727,18 +775,21 @@ fn spend_in_fork_and_compact() {
 			.unwrap()
 			.is_none());
 
-		// add 20 blocks to go past the test horizon
+		// Reach the compaction threshold
 		let mut prev = prev_fork;
-		for n in 0..20 {
+		for n in 0..global::cut_through_horizon() as u64 + 60 {
 			let next = prepare_block(&kc, &prev, &chain, 11 + n);
 			prev = next.header.clone();
 			chain.process_block(next, chain::Options::SKIP_POW).unwrap();
 		}
 
 		chain.validate(false).unwrap();
-		if let Err(e) = chain.compact() {
-			panic!("Error compacting chain: {:?}", e);
-		}
+		let output = tx2.outputs()[0].commitment();
+		let output_header = chain.get_header_for_output(output).unwrap();
+		let tail = chain.tail().unwrap();
+		chain.compact().unwrap();
+		assert!(chain.tail().unwrap().height > tail.height);
+		assert_eq!(chain.get_header_for_output(output).unwrap(), output_header);
 		if let Err(e) = chain.validate(false) {
 			panic!("Validation error after compacting chain: {:?}", e);
 		}
