@@ -46,6 +46,18 @@ pub struct SyncRunner {
 	stop_state: Arc<StopState>,
 }
 
+fn complete_sync(
+	sync_state: &SyncState,
+	stop_state: &StopState,
+	compact: impl FnOnce() -> Result<(), chain::Error>,
+) -> Result<(), chain::Error> {
+	let result = compact();
+	if !stop_state.is_stopped() {
+		sync_state.update_if(SyncStatus::NoSync, |status| status != SyncStatus::Shutdown);
+	}
+	result
+}
+
 impl SyncRunner {
 	fn new(
 		sync_state: Arc<SyncState>,
@@ -167,13 +179,12 @@ impl SyncRunner {
 			// quick short-circuit (and a decent sleep) if no syncing is needed
 			if !needs_syncing {
 				if currently_syncing {
-					self.sync_state.update(SyncStatus::NoSync);
-
-					// Initial transition out of a "syncing" state and into NoSync.
-					// This triggers a chain compaction to keep out local node tidy.
-					// Note: Chain compaction runs with an internal threshold
-					// so can be safely run even if the node is restarted frequently.
-					unwrap_or_restart_loop!(self.chain.compact());
+					// Finish the transition even on error so the sync loop won't retry compaction
+					unwrap_or_restart_loop!(complete_sync(
+						&self.sync_state,
+						&self.stop_state,
+						|| self.chain.compact()
+					));
 				}
 
 				// sleep for 10 secs but check stop signal every second
@@ -314,5 +325,61 @@ impl SyncRunner {
 			}
 		}
 		Ok((is_syncing, peer_info.height()))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn sync_after_compact() {
+		let state = SyncState::new();
+		let status = SyncStatus::BodySync {
+			current_height: 10,
+			highest_height: 10,
+		};
+		state.update(status);
+		complete_sync(&state, &StopState::new(), || {
+			assert_eq!(state.status(), status);
+			Ok(())
+		})
+		.unwrap();
+		assert_eq!(state.status(), SyncStatus::NoSync);
+	}
+
+	#[test]
+	fn sync_compact_error() {
+		let state = SyncState::new();
+		let result = complete_sync(&state, &StopState::new(), || {
+			Err(chain::Error::Other("compaction failed".into()))
+		});
+		assert!(matches!(result, Err(chain::Error::Other(_))));
+		assert_eq!(state.status(), SyncStatus::NoSync);
+	}
+
+	#[test]
+	fn sync_compact_stop() {
+		let state = SyncState::new();
+		let stop = StopState::new();
+		complete_sync(&state, &stop, || {
+			stop.stop();
+			Ok(())
+		})
+		.unwrap();
+		assert_eq!(state.status(), SyncStatus::Initial);
+	}
+
+	#[test]
+	fn sync_compact_shutdown() {
+		let state = SyncState::new();
+		let stop = StopState::new();
+		complete_sync(&state, &stop, || {
+			// Server::stop sets Shutdown before the stop flag
+			state.update(SyncStatus::Shutdown);
+			Ok(())
+		})
+		.unwrap();
+		assert_eq!(state.status(), SyncStatus::Shutdown);
 	}
 }
