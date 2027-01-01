@@ -122,8 +122,10 @@ fn archive_compaction() {
 	chain.compact().unwrap();
 	assert_eq!(chain.store().compaction_head().unwrap(), Some(compacted));
 
+	let mut outputs = vec![];
 	for height in 3..=61 {
 		let block = prepare_block(&keychain, &chain.head_header().unwrap(), &chain, height);
+		outputs.push((block.outputs()[0].commitment(), height));
 		process_block(&chain, &block);
 		if height == 60 {
 			chain.compact().unwrap();
@@ -136,7 +138,94 @@ fn archive_compaction() {
 		Some(chain.head().unwrap())
 	);
 
+	// Exercise both repair paths
+	for count in [1, outputs.len()] {
+		let store = chain.store();
+		let mut batch = store.batch().unwrap();
+		for (commit, _) in outputs.iter().take(count) {
+			batch.delete_output_pos_height(commit).unwrap();
+		}
+		// A marker ahead of the head must not suppress compaction
+		let mut marker = chain.head().unwrap();
+		marker.height += 1;
+		batch.save_compaction_head(&marker).unwrap();
+		batch.commit().unwrap();
+		chain.compact().unwrap();
+		assert_eq!(
+			store.compaction_head().unwrap(),
+			Some(chain.head().unwrap())
+		);
+		for (commit, height) in &outputs {
+			assert_eq!(
+				chain.get_header_for_output(*commit).unwrap().height,
+				*height
+			);
+		}
+	}
+
+	// Repair mismatched, zero, out-of-range and unreadable positions
+	let store = chain.store();
+	let expected: Vec<_> = outputs
+		.iter()
+		.map(|(commit, _)| store.get_output_pos_height(commit).unwrap().unwrap())
+		.collect();
+	let mut batch = store.batch().unwrap();
+	for (i, pos) in [expected[1].pos, 0, u64::MAX].into_iter().enumerate() {
+		batch
+			.save_output_pos_height(
+				&outputs[i].0,
+				chain::types::CommitPos {
+					pos,
+					height: expected[i].height,
+				},
+			)
+			.unwrap();
+	}
+	batch
+		.db
+		.put(
+			Some(chain::store::OUTPUT_POS_PREFIX),
+			outputs[3].0.as_ref(),
+			&[0],
+		)
+		.unwrap();
+	let mut marker = chain.head().unwrap();
+	marker.height += 1;
+	batch.save_compaction_head(&marker).unwrap();
+	batch.commit().unwrap();
+	chain.compact().unwrap();
+	for ((commit, _), expected) in outputs.iter().zip(expected) {
+		let actual = store.get_output_pos_height(commit).unwrap().unwrap();
+		assert_eq!((actual.pos, actual.height), (expected.pos, expected.height));
+	}
+	chain.validate(false).unwrap();
+
+	assert_eq!(
+		store.compaction_head().unwrap(),
+		Some(chain.head().unwrap())
+	);
+
 	clean_output_dir(chain_dir);
+}
+
+#[test]
+fn repair_genesis_output() {
+	let dir = ".grin.repair_genesis_output";
+	clean_output_dir(dir);
+	global::set_local_chain_type(ChainTypes::Testnet);
+	let genesis = global::get_genesis_block();
+	let commit = genesis.outputs()[0].commitment();
+	{
+		let chain = init_chain(dir, genesis.clone());
+		let store = chain.store();
+		let mut batch = store.batch().unwrap();
+		batch.delete_output_pos_height(&commit).unwrap();
+		batch.commit().unwrap();
+	}
+
+	let chain = init_chain(dir, genesis);
+	assert_eq!(chain.get_header_for_output(commit).unwrap().height, 0);
+	clean_output_dir(dir);
 }
 
 // Convenience wrapper for processing a full block on the test chain.
