@@ -2266,9 +2266,7 @@ fn input_pos_to_rewind(
 	let mut bitmap = Bitmap::new();
 	let mut current = head_header.clone();
 	while current.height > block_header.height {
-		if let Ok(block_bitmap) = batch.get_block_input_bitmap(&current.hash()) {
-			bitmap.or_inplace(&block_bitmap);
-		}
+		bitmap.or_inplace(&batch.get_block_input_bitmap(&current.hash())?);
 		current = batch.get_previous_header(&current)?;
 	}
 	Ok(bitmap)
