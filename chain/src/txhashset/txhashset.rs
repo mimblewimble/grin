@@ -689,13 +689,17 @@ impl TxHashSet {
 		let output_pmmr = ReadonlyPMMR::at(&self.output_pmmr_h.backend, self.output_pmmr_h.size);
 		debug!("init_output_pos_index: checking indexed outputs against the UTXO set...");
 
+		let genesis_hash = header_pmmr.get_header_hash_by_height(0)?;
+		let genesis_size = batch.get_block_header(&genesis_hash)?.output_mmr_size;
+
 		// Iterate over the current output_pos index, removing any entries that
 		// do not point to the expected output.
 		// Cache validated 64-bit positions for the UTXO scan
 		let mut indexed_pos = Treemap::new();
 		let mut pos_to_delete = vec![];
 		batch.for_each_output_pos(|key, pos| {
-			if let Some(pos1) = pos.filter(|p| p.pos > 0) {
+			if let Some(pos1) = pos.filter(|p| p.pos > 0 && (p.pos > genesis_size || p.height == 0))
+			{
 				if let Some(out) = output_pmmr.get_data(pos1.pos - 1) {
 					if batch.is_match_output_pos_key(key, &out.commitment()) {
 						indexed_pos.add(pos1.pos);

@@ -252,6 +252,17 @@ fn repair_genesis_output() {
 		batch.commit().unwrap();
 	}
 
+	{
+		let chain = init_chain(dir, genesis.clone());
+		assert_eq!(chain.get_header_for_output(commit).unwrap().height, 0);
+		let store = chain.store();
+		let mut batch = store.batch().unwrap();
+		let mut pos = batch.get_output_pos_height(&commit).unwrap().unwrap();
+		pos.height = 1;
+		batch.save_output_pos_height(&commit, pos).unwrap();
+		batch.commit().unwrap();
+	}
+
 	let chain = init_chain(dir, genesis);
 	assert_eq!(chain.get_header_for_output(commit).unwrap().height, 0);
 	clean_output_dir(dir);
