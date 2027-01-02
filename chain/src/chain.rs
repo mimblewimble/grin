@@ -42,7 +42,7 @@ use grin_store::Error::NotFoundErr;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,8 @@ pub const MAX_ORPHAN_SIZE: usize = 200;
 
 /// When evicting, very old orphans are evicted first
 const MAX_ORPHAN_AGE_SECS: u64 = 300;
+
+const COMPACTION_INTERVAL_BLOCKS: u64 = 60;
 
 #[derive(Debug, Clone)]
 struct Orphan {
@@ -156,6 +158,7 @@ pub struct Chain {
 	pow_verifier: fn(&BlockHeader) -> Result<(), pow::Error>,
 	denylist: Arc<RwLock<Vec<Hash>>>,
 	archive_mode: bool,
+	compaction_stopped: AtomicBool,
 	genesis: Block,
 }
 
@@ -206,6 +209,7 @@ impl Chain {
 			pow_verifier,
 			denylist: Arc::new(RwLock::new(vec![])),
 			archive_mode,
+			compaction_stopped: AtomicBool::new(false),
 			genesis,
 		};
 
@@ -1216,6 +1220,7 @@ impl Chain {
 		txhashset.init_recent_kernel_pos_index(&header_pmmr, &mut batch)?;
 
 		// Commit all the changes to the db.
+		debug!("txhashset_write: committing validated state...");
 		batch.commit()?;
 
 		debug!("txhashset_write: finished committing the batch (head etc.)");
@@ -1293,6 +1298,10 @@ impl Chain {
 		let tail_hash = header_pmmr.get_header_hash_by_height(head.height - horizon)?;
 		let tail = batch.get_block_header(&tail_hash)?;
 
+		debug!(
+			"remove_historical_blocks: scanning and removing blocks below height {}...",
+			tail.height
+		);
 		// Remove old blocks (including short-lived fork blocks) which height < tail.height
 		let mut blocks_to_delete = vec![];
 		let iter = batch.blocks_iter()?;
@@ -1317,19 +1326,30 @@ impl Chain {
 		Ok(())
 	}
 
+	/// Prevent new compactions and wait for the current writer to finish
+	pub fn stop_compaction(&self) {
+		self.compaction_stopped.store(true, Ordering::Relaxed);
+		drop(self.txhashset.read());
+	}
+
 	/// Triggers chain compaction.
 	///
 	/// * compacts the txhashset based on current prune_list
 	/// * removes historical blocks and associated data from the db (unless archive mode)
 	///
 	pub fn compact(&self) -> Result<(), Error> {
-		// A node may be restarted multiple times in a short period of time.
-		// We compact at most once per 60 blocks in this situation by comparing
-		// current "head" and "tail" height to our cut-through horizon and
-		// allowing an additional 60 blocks in height before allowing a further compaction.
+		self.compact_inner(false)
+	}
+
+	/// Respect the archive interval for automatic compaction
+	pub fn compact_if_needed(&self) -> Result<(), Error> {
+		self.compact_inner(true)
+	}
+
+	fn compact_inner(&self, automatic: bool) -> Result<(), Error> {
 		if let (Ok(tail), Ok(head)) = (self.tail(), self.head()) {
 			let horizon = global::cut_through_horizon() as u64;
-			let threshold = horizon.saturating_add(60);
+			let threshold = horizon.saturating_add(COMPACTION_INTERVAL_BLOCKS);
 			let next_compact = tail.height.saturating_add(threshold);
 			if next_compact > head.height {
 				debug!(
@@ -1347,14 +1367,33 @@ impl Chain {
 		// Take a write lock on the txhashet and start a new writeable db batch.
 		let header_pmmr = self.header_pmmr.read();
 		let mut txhashset = self.txhashset.write();
+		if self.compaction_stopped.load(Ordering::Relaxed) {
+			return Ok(());
+		}
 		let mut batch = self.store.batch()?;
 
+		let head = batch.head()?;
+		// Archive compaction does not advance the body tail
+		// Check the marker under the write lock to serialize compaction attempts
+		if automatic && self.archive_mode() {
+			if let Some(last_compact) = batch.compaction_head()?.map(|x| x.height) {
+				let next_compact = last_compact.saturating_add(COMPACTION_INTERVAL_BLOCKS);
+				if last_compact <= head.height && next_compact > head.height {
+					debug!(
+						"compact: skipping archive compaction (next at {})",
+						next_compact
+					);
+					return Ok(());
+				}
+			}
+		}
+		let now = Instant::now();
+		info!("compact: starting at height {}", head.height);
 		// Compact the txhashset itself (rewriting the pruned backend files).
 		{
-			let head_header = batch.head_header()?;
-			let current_height = head_header.height;
-			let horizon_height =
-				current_height.saturating_sub(global::cut_through_horizon().into());
+			let horizon_height = head
+				.height
+				.saturating_sub(global::cut_through_horizon().into());
 			let horizon_hash = header_pmmr.get_header_hash_by_height(horizon_height)?;
 			let horizon_header = batch.get_block_header(&horizon_hash)?;
 
@@ -1373,8 +1412,13 @@ impl Chain {
 		// Rebuild our NRD kernel_pos index based on recent kernel history.
 		txhashset.init_recent_kernel_pos_index(&header_pmmr, &mut batch)?;
 
+		if self.archive_mode() {
+			batch.save_compaction_head(&head)?;
+		}
 		// Commit all the above db changes.
+		debug!("compact: committing database changes...");
 		batch.commit()?;
+		info!("compact: finished in {}ms", now.elapsed().as_millis());
 
 		Ok(())
 	}

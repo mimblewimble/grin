@@ -91,6 +91,183 @@ fn mine_short_chain() {
 	clean_output_dir(chain_dir);
 }
 
+fn init_archive_chain(dir: &str) -> Chain {
+	global::set_local_chain_type(ChainTypes::AutomatedTesting);
+	Chain::init(
+		dir.to_string(),
+		Arc::new(NoopAdapter {}),
+		global::get_genesis_block(),
+		pow::verify_size,
+		true,
+		None,
+	)
+	.unwrap()
+}
+
+#[test]
+fn stop_compaction() {
+	use std::sync::mpsc;
+	use std::time::Duration;
+
+	let dir = ".grin.stop_compaction";
+	clean_output_dir(dir);
+	let chain = init_archive_chain(dir);
+	let txhashset = chain.txhashset();
+	let (tx, rx) = mpsc::channel();
+	std::thread::scope(|scope| {
+		let _writer = txhashset.write();
+		scope.spawn(|| {
+			tx.send(()).unwrap();
+			chain.stop_compaction();
+			tx.send(()).unwrap();
+		});
+		rx.recv().unwrap();
+		assert_eq!(
+			rx.recv_timeout(Duration::from_millis(100)),
+			Err(mpsc::RecvTimeoutError::Timeout)
+		);
+	});
+	chain.compact().unwrap();
+	assert_eq!(chain.store().compaction_head().unwrap(), None);
+	clean_output_dir(dir);
+}
+
+#[test]
+fn archive_compaction() {
+	let chain_dir = ".grin.archive_compaction";
+	clean_output_dir(chain_dir);
+	let mut chain = init_archive_chain(chain_dir);
+	let keychain = ExtKeychain::from_random_seed(false).unwrap();
+	// Tail starts at 1, plus the cut-through horizon and 60 blocks
+	let first = 1 + u64::from(global::cut_through_horizon()) + 60;
+	let mut outputs = vec![];
+	for height in 1..=first + 60 {
+		let block = prepare_block(&keychain, &chain.head_header().unwrap(), &chain, height);
+		outputs.push((block.outputs()[0].commitment(), height));
+		process_block(&chain, &block);
+		if height == first - 1 {
+			chain.compact().unwrap();
+			assert_eq!(chain.store().compaction_head().unwrap(), None);
+		} else if height == first {
+			chain.compact_if_needed().unwrap();
+			drop(chain);
+			chain = init_archive_chain(chain_dir);
+			assert_eq!(
+				chain.store().compaction_head().unwrap(),
+				Some(chain.head().unwrap())
+			);
+		} else if height == first + 59 {
+			chain.compact_if_needed().unwrap();
+			assert_eq!(
+				chain.store().compaction_head().unwrap().unwrap().height,
+				first
+			);
+		}
+	}
+	chain.compact_if_needed().unwrap();
+	assert_eq!(
+		chain.store().compaction_head().unwrap(),
+		Some(chain.head().unwrap())
+	);
+
+	// Exercise both repair paths
+	for count in [1, outputs.len()] {
+		let store = chain.store();
+		let mut batch = store.batch().unwrap();
+		for (commit, _) in outputs.iter().take(count) {
+			batch.delete_output_pos_height(commit).unwrap();
+		}
+		batch.commit().unwrap();
+		chain.compact().unwrap();
+		assert_eq!(
+			store.compaction_head().unwrap(),
+			Some(chain.head().unwrap())
+		);
+		for (commit, height) in &outputs {
+			assert_eq!(
+				chain.get_header_for_output(*commit).unwrap().height,
+				*height
+			);
+		}
+	}
+
+	// Repair mismatched, zero, out-of-range and unreadable positions
+	let store = chain.store();
+	let expected: Vec<_> = outputs
+		.iter()
+		.map(|(commit, _)| store.get_output_pos_height(commit).unwrap().unwrap())
+		.collect();
+	let mut batch = store.batch().unwrap();
+	for (i, pos) in [expected[1].pos, 0, u64::MAX].into_iter().enumerate() {
+		batch
+			.save_output_pos_height(
+				&outputs[i].0,
+				chain::types::CommitPos {
+					pos,
+					height: expected[i].height,
+				},
+			)
+			.unwrap();
+	}
+	batch
+		.db
+		.put(
+			Some(chain::store::OUTPUT_POS_PREFIX),
+			outputs[3].0.as_ref(),
+			&[0],
+		)
+		.unwrap();
+	// A marker ahead of the head must not suppress compaction
+	let mut marker = chain.head().unwrap();
+	marker.height += 1;
+	batch.save_compaction_head(&marker).unwrap();
+	batch.commit().unwrap();
+	chain.compact_if_needed().unwrap();
+	for ((commit, _), expected) in outputs.iter().zip(expected) {
+		let actual = store.get_output_pos_height(commit).unwrap().unwrap();
+		assert_eq!((actual.pos, actual.height), (expected.pos, expected.height));
+	}
+	chain.validate(false).unwrap();
+
+	assert_eq!(
+		store.compaction_head().unwrap(),
+		Some(chain.head().unwrap())
+	);
+
+	clean_output_dir(chain_dir);
+}
+
+#[test]
+fn repair_genesis_output() {
+	let dir = ".grin.repair_genesis_output";
+	clean_output_dir(dir);
+	global::set_local_chain_type(ChainTypes::Testnet);
+	let genesis = global::get_genesis_block();
+	let commit = genesis.outputs()[0].commitment();
+	{
+		let chain = init_chain(dir, genesis.clone());
+		let store = chain.store();
+		let mut batch = store.batch().unwrap();
+		batch.delete_output_pos_height(&commit).unwrap();
+		batch.commit().unwrap();
+	}
+
+	{
+		let chain = init_chain(dir, genesis.clone());
+		assert_eq!(chain.get_header_for_output(commit).unwrap().height, 0);
+		let store = chain.store();
+		let mut batch = store.batch().unwrap();
+		let mut pos = batch.get_output_pos_height(&commit).unwrap().unwrap();
+		pos.height = 1;
+		batch.save_output_pos_height(&commit, pos).unwrap();
+		batch.commit().unwrap();
+	}
+
+	let chain = init_chain(dir, genesis);
+	assert_eq!(chain.get_header_for_output(commit).unwrap().height, 0);
+	clean_output_dir(dir);
+}
+
 // Convenience wrapper for processing a full block on the test chain.
 fn process_header(chain: &Chain, header: &BlockHeader) {
 	chain
@@ -727,18 +904,21 @@ fn spend_in_fork_and_compact() {
 			.unwrap()
 			.is_none());
 
-		// add 20 blocks to go past the test horizon
+		// Reach the compaction threshold
 		let mut prev = prev_fork;
-		for n in 0..20 {
+		for n in 0..global::cut_through_horizon() as u64 + 60 {
 			let next = prepare_block(&kc, &prev, &chain, 11 + n);
 			prev = next.header.clone();
 			chain.process_block(next, chain::Options::SKIP_POW).unwrap();
 		}
 
 		chain.validate(false).unwrap();
-		if let Err(e) = chain.compact() {
-			panic!("Error compacting chain: {:?}", e);
-		}
+		let output = tx2.outputs()[0].commitment();
+		let output_header = chain.get_header_for_output(output).unwrap();
+		let tail = chain.tail().unwrap();
+		chain.compact().unwrap();
+		assert!(chain.tail().unwrap().height > tail.height);
+		assert_eq!(chain.get_header_for_output(output).unwrap(), output_header);
 		if let Err(e) = chain.validate(false) {
 			panic!("Validation error after compacting chain: {:?}", e);
 		}

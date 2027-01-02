@@ -55,6 +55,12 @@ fn test_store_indices() {
 
 			// Block is deleted within this batch.
 			assert!(batch.get_block(&block_hash).is_err());
+
+			// Compaction requires the spent index for rewind
+			let horizon = batch.get_previous_header(&block_header).unwrap();
+			let err = batch.get_spent_index(&block_hash).unwrap_err();
+			let result = chain.txhashset().write().compact(&horizon, &batch);
+			assert_eq!(result, Err(err.into()));
 		}
 
 		// Check the batch did not commit any changes to the store .

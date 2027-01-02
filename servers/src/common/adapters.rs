@@ -1246,7 +1246,7 @@ where
 			let _ = thread::Builder::new()
 				.name("compactor".to_string())
 				.spawn(move || {
-					if let Err(e) = chain.compact() {
+					if let Err(e) = chain.compact_if_needed() {
 						error!("Could not compact chain: {:?}", e);
 					}
 				});
